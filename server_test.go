@@ -1,0 +1,237 @@
+package proxy
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+// ── helpers ──────────────────────────────────────────────────────────────────
+
+func newAnthropicBody(stream bool) string {
+	streamStr := "false"
+	if stream {
+		streamStr = "true"
+	}
+	return fmt.Sprintf(`{
+		"model": "claude-3-5-sonnet-20241022",
+		"max_tokens": 64,
+		"stream": %s,
+		"messages": [{"role": "user", "content": "hello"}]
+	}`, streamStr)
+}
+
+func postMessages(t *testing.T, handler http.Handler, body string, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	return rr
+}
+
+// ── TestPassthroughNonStreaming ───────────────────────────────────────────────
+
+func TestPassthroughNonStreaming(t *testing.T) {
+	upstreamBody := `{"id":"msg_001","type":"message","role":"assistant","content":[{"type":"text","text":"hi"}],"model":"claude-3-5-sonnet-20241022","stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}`
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqBody, _ := io.ReadAll(r.Body)
+		defer r.Body.Close()
+
+		if !json.Valid(reqBody) {
+			t.Error("upstream received invalid JSON")
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(upstreamBody)) //nolint:errcheck
+	}))
+	defer upstream.Close()
+
+	srv := NewPassthroughServer(upstream.URL, "test-key")
+	rr := postMessages(t, srv.Handler(), newAnthropicBody(false), nil)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d; body: %s", rr.Code, rr.Body.String())
+	}
+
+	got := strings.TrimSpace(rr.Body.String())
+	if got != upstreamBody {
+		t.Errorf("response body mismatch\ngot:  %s\nwant: %s", got, upstreamBody)
+	}
+}
+
+// ── TestPassthroughStreaming ──────────────────────────────────────────────────
+
+func TestPassthroughStreaming(t *testing.T) {
+	sseEvents := "event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(sseEvents)) //nolint:errcheck
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+	}))
+	defer upstream.Close()
+
+	srv := NewPassthroughServer(upstream.URL, "test-key")
+	rr := postMessages(t, srv.Handler(), newAnthropicBody(true), nil)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d; body: %s", rr.Code, rr.Body.String())
+	}
+
+	got := rr.Body.String()
+	if !strings.Contains(got, "message_start") {
+		t.Errorf("SSE response missing message_start; got: %q", got)
+	}
+	if !strings.Contains(got, "message_stop") {
+		t.Errorf("SSE response missing message_stop; got: %q", got)
+	}
+}
+
+// ── TestPassthroughHeaders ────────────────────────────────────────────────────
+
+func TestPassthroughHeaders(t *testing.T) {
+	var capturedAPIKey, capturedVersion, capturedBeta string
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedAPIKey = r.Header.Get("x-api-key")
+		capturedVersion = r.Header.Get("anthropic-version")
+		capturedBeta = r.Header.Get("anthropic-beta")
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"id":"msg_001","type":"message","role":"assistant","content":[],"model":"claude-3-5-sonnet-20241022","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)) //nolint:errcheck
+	}))
+	defer upstream.Close()
+
+	srv := NewPassthroughServer(upstream.URL, "sk-ant-test")
+	headers := map[string]string{
+		"anthropic-version": "2023-06-01",
+		"anthropic-beta":    "tools-2024-04-04",
+	}
+	rr := postMessages(t, srv.Handler(), newAnthropicBody(false), headers)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+
+	if capturedAPIKey != "sk-ant-test" {
+		t.Errorf("x-api-key: got %q, want %q", capturedAPIKey, "sk-ant-test")
+	}
+	if capturedVersion != "2023-06-01" {
+		t.Errorf("anthropic-version: got %q, want %q", capturedVersion, "2023-06-01")
+	}
+	if capturedBeta != "tools-2024-04-04" {
+		t.Errorf("anthropic-beta: got %q, want %q", capturedBeta, "tools-2024-04-04")
+	}
+}
+
+// ── TestTranslateModeUnchanged ────────────────────────────────────────────────
+
+func TestTranslateModeUnchanged(t *testing.T) {
+	var capturedRequest map[string]interface{}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		json.Unmarshal(body, &capturedRequest) //nolint:errcheck
+
+		oaiResp := `{
+			"id": "chatcmpl-001",
+			"object": "chat.completion",
+			"choices": [{
+				"index": 0,
+				"message": {"role": "assistant", "content": "Hello!"},
+				"finish_reason": "stop"
+			}],
+			"usage": {"prompt_tokens": 5, "completion_tokens": 3}
+		}`
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(oaiResp)) //nolint:errcheck
+	}))
+	defer upstream.Close()
+
+	gatewayURL := upstream.URL + "/v1/chat/completions"
+	srv := NewServer(gatewayURL, "")
+	rr := postMessages(t, srv.Handler(), newAnthropicBody(false), nil)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("translate mode: expected 200, got %d; body: %s", rr.Code, rr.Body.String())
+	}
+
+	var resp map[string]interface{}
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+	if resp["type"] != "message" {
+		t.Errorf("expected Anthropic response type=message, got %v", resp["type"])
+	}
+
+	if capturedRequest == nil {
+		t.Fatal("upstream never received a request")
+	}
+	if _, ok := capturedRequest["messages"]; !ok {
+		t.Error("upstream request missing 'messages' field (expected OpenAI format)")
+	}
+	if model, ok := capturedRequest["model"].(string); !ok || model == "" {
+		t.Error("upstream request missing 'model' field")
+	}
+}
+
+// ── TestModelMapping ─────────────────────────────────────────────────────────
+
+func TestModelMapping(t *testing.T) {
+	var capturedModel string
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req map[string]interface{}
+		json.Unmarshal(body, &req) //nolint:errcheck
+		if m, ok := req["model"].(string); ok {
+			capturedModel = m
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"id":"chatcmpl-001","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)) //nolint:errcheck
+	}))
+	defer upstream.Close()
+
+	srv := NewServer(upstream.URL+"/v1/chat/completions", "", WithModelMap(map[string]string{
+		"claude-3-5-sonnet-20241022": "gpt-4o",
+	}))
+
+	postMessages(t, srv.Handler(), newAnthropicBody(false), nil)
+
+	if capturedModel != "gpt-4o" {
+		t.Errorf("expected model 'gpt-4o', got %q", capturedModel)
+	}
+}
+
+// ── TestHealthEndpoint ───────────────────────────────────────────────────────
+
+func TestHealthEndpoint(t *testing.T) {
+	srv := NewServer("http://localhost", "")
+	req := httptest.NewRequest("GET", "/health", nil)
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+	if !strings.Contains(rr.Body.String(), `"ok"`) {
+		t.Errorf("expected ok status, got %s", rr.Body.String())
+	}
+}

@@ -1,0 +1,335 @@
+package proxy
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// Mode determines how the proxy handles incoming requests.
+type Mode string
+
+const (
+	// ModeTranslate converts Anthropic Messages API requests to OpenAI Chat Completions format.
+	ModeTranslate Mode = "translate"
+	// ModePassthrough forwards Anthropic requests unchanged to an upstream Anthropic-compatible endpoint.
+	ModePassthrough Mode = "passthrough"
+)
+
+// Server is an Anthropic proxy that can either translate requests to OpenAI format
+// or forward them unchanged (passthrough) to an upstream Anthropic-compatible endpoint.
+type Server struct {
+	gatewayURL string
+	gatewayKey string
+	mode       Mode
+	client     *http.Client
+	modelMap   map[string]string
+}
+
+// Option configures a Server.
+type Option func(*Server)
+
+// WithModelMap sets a custom model name mapping.
+// When translating requests, model names are looked up in this map.
+// If a model is not found, the original name is used as-is.
+func WithModelMap(m map[string]string) Option {
+	return func(s *Server) {
+		s.modelMap = m
+	}
+}
+
+// WithHTTPClient sets a custom HTTP client for upstream requests.
+func WithHTTPClient(c *http.Client) Option {
+	return func(s *Server) {
+		s.client = c
+	}
+}
+
+func newHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 0, // No timeout for streaming
+		Transport: &http.Transport{
+			MaxIdleConns:        100,
+			MaxIdleConnsPerHost: 20,
+			IdleConnTimeout:     90 * time.Second,
+		},
+	}
+}
+
+// NewServer creates a proxy Server that translates Anthropic requests to OpenAI format
+// and forwards them to gatewayURL (should be an OpenAI-compatible /v1/chat/completions endpoint).
+func NewServer(gatewayURL, gatewayKey string, opts ...Option) *Server {
+	s := &Server{
+		gatewayURL: gatewayURL,
+		gatewayKey: gatewayKey,
+		mode:       ModeTranslate,
+		client:     newHTTPClient(),
+	}
+	for _, o := range opts {
+		o(s)
+	}
+	return s
+}
+
+// NewPassthroughServer creates a proxy Server that forwards Anthropic requests unchanged
+// to anthropicBaseURL. All Anthropic-specific headers (x-api-key, anthropic-version,
+// anthropic-beta) are preserved and forwarded.
+func NewPassthroughServer(anthropicBaseURL, authToken string, opts ...Option) *Server {
+	s := &Server{
+		gatewayURL: strings.TrimRight(anthropicBaseURL, "/") + "/v1/messages",
+		gatewayKey: authToken,
+		mode:       ModePassthrough,
+		client:     newHTTPClient(),
+	}
+	for _, o := range opts {
+		o(s)
+	}
+	return s
+}
+
+// Handler returns an http.Handler that serves the proxy endpoints.
+//
+// Routes:
+//   - POST /v1/messages — proxy handler
+//   - GET  /health      — health check
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/messages", s.handleMessages)
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"status":"ok"}`)) //nolint:errcheck
+	})
+	return mux
+}
+
+// MapModel translates a model name using the configured mapping.
+// If no mapping exists, the original name is returned as-is.
+func (s *Server) MapModel(model string) string {
+	if s.modelMap != nil {
+		if mapped, ok := s.modelMap[model]; ok {
+			return mapped
+		}
+	}
+	return model
+}
+
+func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		s.sendError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+
+	bodyBytes, err := io.ReadAll(r.Body)
+	if err != nil {
+		s.sendError(w, http.StatusBadRequest, "Failed to read request body")
+		return
+	}
+	defer r.Body.Close()
+
+	if s.mode == ModePassthrough {
+		s.handlePassthrough(w, r, bodyBytes)
+		return
+	}
+
+	var anthropicReq AnthropicRequest
+	if err := json.Unmarshal(bodyBytes, &anthropicReq); err != nil {
+		s.sendError(w, http.StatusBadRequest, "Invalid JSON")
+		return
+	}
+
+	oaiReq, err := TranslateRequest(&anthropicReq, s.MapModel)
+	if err != nil {
+		s.sendError(w, http.StatusBadRequest, fmt.Sprintf("Translation error: %v", err))
+		return
+	}
+
+	oaiReqBytes, err := json.Marshal(oaiReq)
+	if err != nil {
+		s.sendError(w, http.StatusInternalServerError, "Failed to marshal request")
+		return
+	}
+
+	gatewayReq, err := http.NewRequestWithContext(r.Context(), "POST", s.gatewayURL, bytes.NewReader(oaiReqBytes))
+	if err != nil {
+		s.sendError(w, http.StatusInternalServerError, "Failed to create gateway request")
+		return
+	}
+
+	gatewayReq.Header.Set("Content-Type", "application/json")
+	if s.gatewayKey != "" {
+		gatewayReq.Header.Set("Authorization", "Bearer "+s.gatewayKey)
+	}
+
+	// Pass through auth from original request
+	if auth := r.Header.Get("Authorization"); auth != "" && s.gatewayKey == "" {
+		gatewayReq.Header.Set("Authorization", auth)
+	}
+	if apiKey := r.Header.Get("x-api-key"); apiKey != "" && s.gatewayKey == "" {
+		gatewayReq.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+
+	resp, err := s.client.Do(gatewayReq)
+	if err != nil {
+		log.Printf("[proxy] gateway error: %v", err)
+		s.sendError(w, http.StatusBadGateway, fmt.Sprintf("Gateway error: %v", err))
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(resp.Body)
+		log.Printf("[proxy] gateway %d: %s", resp.StatusCode, string(errBody))
+		s.sendError(w, resp.StatusCode, string(errBody))
+		return
+	}
+
+	if anthropicReq.Stream {
+		s.handleStreaming(w, resp, anthropicReq.Model)
+	} else {
+		s.handleNonStreaming(w, resp, anthropicReq.Model)
+	}
+}
+
+// handlePassthrough forwards the request body unchanged to the upstream Anthropic endpoint.
+func (s *Server) handlePassthrough(w http.ResponseWriter, r *http.Request, bodyBytes []byte) {
+	upstreamReq, err := http.NewRequestWithContext(r.Context(), "POST", s.gatewayURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		s.sendError(w, http.StatusInternalServerError, "Failed to create upstream request")
+		return
+	}
+
+	upstreamReq.Header.Set("Content-Type", "application/json")
+
+	// Forward auth: configured key takes priority, then original headers
+	if s.gatewayKey != "" {
+		upstreamReq.Header.Set("x-api-key", s.gatewayKey)
+	} else {
+		if apiKey := r.Header.Get("x-api-key"); apiKey != "" {
+			upstreamReq.Header.Set("x-api-key", apiKey)
+		}
+		if auth := r.Header.Get("Authorization"); auth != "" {
+			upstreamReq.Header.Set("Authorization", auth)
+		}
+	}
+
+	// Forward Anthropic-specific headers unchanged
+	for _, hdr := range []string{"anthropic-version", "anthropic-beta"} {
+		if v := r.Header.Get(hdr); v != "" {
+			upstreamReq.Header.Set(hdr, v)
+		}
+	}
+
+	resp, err := s.client.Do(upstreamReq)
+	if err != nil {
+		log.Printf("[proxy/passthrough] upstream error: %v", err)
+		s.sendError(w, http.StatusBadGateway, fmt.Sprintf("Upstream error: %v", err))
+		return
+	}
+	defer resp.Body.Close()
+
+	// Copy upstream response headers to client
+	for k, vals := range resp.Header {
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+
+	if _, err := io.Copy(w, resp.Body); err != nil {
+		log.Printf("[proxy/passthrough] copy error: %v", err)
+	}
+
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (s *Server) handleNonStreaming(w http.ResponseWriter, resp *http.Response, requestModel string) {
+	bodyBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		s.sendError(w, http.StatusBadGateway, "Failed to read gateway response")
+		return
+	}
+
+	var oaiResp OAIResponse
+	if err := json.Unmarshal(bodyBytes, &oaiResp); err != nil {
+		s.sendError(w, http.StatusBadGateway, "Failed to parse gateway response")
+		return
+	}
+
+	anthropicResp := TranslateResponse(&oaiResp, requestModel)
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(anthropicResp) //nolint:errcheck
+}
+
+func (s *Server) handleStreaming(w http.ResponseWriter, resp *http.Response, requestModel string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+
+	state := NewStreamState()
+	reader := bufio.NewReader(resp.Body)
+	buffer := ""
+
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			if err != io.EOF {
+				log.Printf("[proxy] stream read error: %v", err)
+			}
+			break
+		}
+
+		buffer += line
+
+		if strings.HasSuffix(line, "\n") {
+			lines := strings.Split(strings.TrimSuffix(buffer, "\n"), "\n")
+			buffer = ""
+
+			for _, l := range lines {
+				trimmed := strings.TrimSpace(l)
+				if trimmed == "" {
+					continue
+				}
+
+				translated := TranslateStreamChunk(trimmed, requestModel, state)
+				if translated != "" {
+					w.Write([]byte(translated)) //nolint:errcheck
+					if f, ok := w.(http.Flusher); ok {
+						f.Flush()
+					}
+				}
+			}
+		}
+	}
+
+	if strings.TrimSpace(buffer) != "" {
+		translated := TranslateStreamChunk(strings.TrimSpace(buffer), requestModel, state)
+		if translated != "" {
+			w.Write([]byte(translated)) //nolint:errcheck
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+		}
+	}
+}
+
+func (s *Server) sendError(w http.ResponseWriter, statusCode int, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(statusCode)
+	json.NewEncoder(w).Encode(ErrorResponse{ //nolint:errcheck
+		Type:  "error",
+		Error: ErrorDetails{Type: "api_error", Message: message},
+	})
+}
