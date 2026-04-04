@@ -97,10 +97,12 @@ func NewPassthroughServer(anthropicBaseURL, authToken string, opts ...Option) *S
 //
 // Routes:
 //   - POST /v1/messages — proxy handler
+//   - GET  /v1/models   — model list
 //   - GET  /health      — health check
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/messages", s.handleMessages)
+	mux.HandleFunc("/v1/models", s.handleModels)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"status":"ok"}`)) //nolint:errcheck
@@ -323,6 +325,106 @@ func (s *Server) handleStreaming(w http.ResponseWriter, resp *http.Response, req
 			}
 		}
 	}
+}
+
+func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		s.sendError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+
+	if s.mode == ModePassthrough {
+		s.handleModelsPassthrough(w, r)
+		return
+	}
+
+	s.handleModelsTranslate(w, r)
+}
+
+// handleModelsPassthrough forwards GET /v1/models to the upstream Anthropic endpoint.
+func (s *Server) handleModelsPassthrough(w http.ResponseWriter, r *http.Request) {
+	// gatewayURL is "baseURL/v1/messages", derive models URL
+	modelsURL := strings.TrimSuffix(s.gatewayURL, "/v1/messages") + "/v1/models"
+
+	upstreamReq, err := http.NewRequestWithContext(r.Context(), "GET", modelsURL, nil)
+	if err != nil {
+		s.sendError(w, http.StatusInternalServerError, "Failed to create upstream request")
+		return
+	}
+
+	if s.gatewayKey != "" {
+		upstreamReq.Header.Set("x-api-key", s.gatewayKey)
+	} else if apiKey := r.Header.Get("x-api-key"); apiKey != "" {
+		upstreamReq.Header.Set("x-api-key", apiKey)
+	}
+	if v := r.Header.Get("anthropic-version"); v != "" {
+		upstreamReq.Header.Set("anthropic-version", v)
+	}
+
+	resp, err := s.client.Do(upstreamReq)
+	if err != nil {
+		s.sendError(w, http.StatusBadGateway, fmt.Sprintf("Upstream error: %v", err))
+		return
+	}
+	defer resp.Body.Close()
+
+	for k, vals := range resp.Header {
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	io.Copy(w, resp.Body) //nolint:errcheck
+}
+
+// handleModelsTranslate fetches models from the OpenAI-compatible gateway
+// and translates the response to Anthropic format.
+func (s *Server) handleModelsTranslate(w http.ResponseWriter, r *http.Request) {
+	// gatewayURL may be ".../v1/chat/completions" or ".../v4/chat/completions" etc.
+	// Strip "/chat/completions" and append "/models".
+	modelsURL := strings.TrimSuffix(s.gatewayURL, "/chat/completions") + "/models"
+
+	upstreamReq, err := http.NewRequestWithContext(r.Context(), "GET", modelsURL, nil)
+	if err != nil {
+		s.sendError(w, http.StatusInternalServerError, "Failed to create upstream request")
+		return
+	}
+
+	if s.gatewayKey != "" {
+		upstreamReq.Header.Set("Authorization", "Bearer "+s.gatewayKey)
+	} else if auth := r.Header.Get("Authorization"); auth != "" {
+		upstreamReq.Header.Set("Authorization", auth)
+	} else if apiKey := r.Header.Get("x-api-key"); apiKey != "" {
+		upstreamReq.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+
+	resp, err := s.client.Do(upstreamReq)
+	if err != nil {
+		s.sendError(w, http.StatusBadGateway, fmt.Sprintf("Gateway error: %v", err))
+		return
+	}
+	defer resp.Body.Close()
+
+	bodyBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		s.sendError(w, http.StatusBadGateway, "Failed to read gateway response")
+		return
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		s.sendError(w, resp.StatusCode, string(bodyBytes))
+		return
+	}
+
+	var oaiModels OAIModelList
+	if err := json.Unmarshal(bodyBytes, &oaiModels); err != nil {
+		s.sendError(w, http.StatusBadGateway, "Failed to parse models response")
+		return
+	}
+
+	anthropicResp := TranslateModelList(&oaiModels)
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(anthropicResp) //nolint:errcheck
 }
 
 func (s *Server) sendError(w http.ResponseWriter, statusCode int, message string) {

@@ -9,17 +9,19 @@ import (
 
 // StreamState maintains state during streaming translation.
 type StreamState struct {
-	Started          bool
-	BlockIndex       int
-	ToolBlockStarted bool
-	OutputTokens     int
-	StopReason       string
-	TextBuffer       string
-	HasToolCalls     bool
-	ToolArgsReplace  map[int]string
-	ToolArgsAppend   map[int]string
-	CurrentToolID    string
-	CurrentToolIdx   int
+	Started              bool
+	BlockIndex           int
+	ToolBlockStarted     bool
+	OutputTokens         int
+	StopReason           string
+	TextBuffer           string
+	ReasoningBuffer      string
+	ThinkingBlockStarted bool
+	HasToolCalls         bool
+	ToolArgsReplace      map[int]string
+	ToolArgsAppend       map[int]string
+	CurrentToolID        string
+	CurrentToolIdx       int
 }
 
 // NewStreamState creates a new StreamState.
@@ -87,6 +89,28 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 			})
 			state.BlockIndex++
 			state.ToolBlockStarted = false
+		}
+
+		// Flush buffered reasoning as thinking block
+		if state.ThinkingBlockStarted {
+			out += SSE("content_block_stop", ContentBlockStopEvent{
+				Type: "content_block_stop", Index: state.BlockIndex,
+			})
+			state.BlockIndex++
+			state.ThinkingBlockStarted = false
+		} else if strings.TrimSpace(state.ReasoningBuffer) != "" {
+			out += SSE("content_block_start", ContentBlockStartEvent{
+				Type: "content_block_start", Index: state.BlockIndex,
+				ContentBlock: ContentBlock{Type: "thinking", Text: ""},
+			})
+			out += SSE("content_block_delta", ContentBlockDeltaEvent{
+				Type: "content_block_delta", Index: state.BlockIndex,
+				Delta: DeltaBlock{Type: "thinking_delta", Text: state.ReasoningBuffer},
+			})
+			out += SSE("content_block_stop", ContentBlockStopEvent{
+				Type: "content_block_stop", Index: state.BlockIndex,
+			})
+			state.BlockIndex++
 		}
 
 		// Flush buffered text only if no tool calls were seen
@@ -224,8 +248,33 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 		}
 	}
 
+	// Handle reasoning_content → thinking block (streamed incrementally)
+	if delta.ReasoningContent != "" {
+		if !state.ThinkingBlockStarted {
+			state.ThinkingBlockStarted = true
+			out += SSE("content_block_start", ContentBlockStartEvent{
+				Type: "content_block_start", Index: state.BlockIndex,
+				ContentBlock: ContentBlock{Type: "thinking", Text: ""},
+			})
+		}
+		out += SSE("content_block_delta", ContentBlockDeltaEvent{
+			Type: "content_block_delta", Index: state.BlockIndex,
+			Delta: DeltaBlock{Type: "thinking_delta", Text: delta.ReasoningContent},
+		})
+		state.ReasoningBuffer += delta.ReasoningContent
+		state.OutputTokens++
+	}
+
 	// Handle text content - buffer only
 	if delta.Content != "" {
+		// Close thinking block before text starts
+		if state.ThinkingBlockStarted {
+			out += SSE("content_block_stop", ContentBlockStopEvent{
+				Type: "content_block_stop", Index: state.BlockIndex,
+			})
+			state.BlockIndex++
+			state.ThinkingBlockStarted = false
+		}
 		state.TextBuffer += delta.Content
 		state.OutputTokens++
 	}

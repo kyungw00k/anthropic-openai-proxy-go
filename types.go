@@ -79,11 +79,12 @@ type OAIRequest struct {
 }
 
 type OAIMessage struct {
-	Role       string          `json:"role"`
-	Content    json.RawMessage `json:"content,omitempty"`
-	ToolCalls  []OAIToolCall   `json:"tool_calls,omitempty"`
-	ToolCallID string          `json:"tool_call_id,omitempty"`
-	Name       string          `json:"name,omitempty"`
+	Role             string          `json:"role"`
+	Content          json.RawMessage `json:"content,omitempty"`
+	ReasoningContent string          `json:"reasoning_content,omitempty"`
+	ToolCalls        []OAIToolCall   `json:"tool_calls,omitempty"`
+	ToolCallID       string          `json:"tool_call_id,omitempty"`
+	Name             string          `json:"name,omitempty"`
 }
 
 type OAIToolCall struct {
@@ -141,9 +142,10 @@ type OAIStreamChoice struct {
 }
 
 type OAIDelta struct {
-	Role      string        `json:"role,omitempty"`
-	Content   string        `json:"content,omitempty"`
-	ToolCalls []OAIToolCall `json:"tool_calls,omitempty"`
+	Role             string        `json:"role,omitempty"`
+	Content          string        `json:"content,omitempty"`
+	ReasoningContent string        `json:"reasoning_content,omitempty"`
+	ToolCalls        []OAIToolCall `json:"tool_calls,omitempty"`
 }
 
 // ── Anthropic SSE Event Types ────────────────────────────────────
@@ -209,6 +211,38 @@ type MessageDeltaUsage struct {
 
 type MessageStopEvent struct {
 	Type string `json:"type"`
+}
+
+// ── Model List Types ─────────────────────────────────────────────
+
+// AnthropicModelList is the response format for GET /v1/models (Anthropic format).
+type AnthropicModelList struct {
+	Data    []AnthropicModel `json:"data"`
+	HasMore bool             `json:"has_more"`
+	FirstID string           `json:"first_id,omitempty"`
+	LastID  string           `json:"last_id,omitempty"`
+}
+
+// AnthropicModel represents a single model entry in Anthropic format.
+type AnthropicModel struct {
+	ID          string `json:"id"`
+	Type        string `json:"type"`
+	DisplayName string `json:"display_name"`
+	CreatedAt   string `json:"created_at,omitempty"`
+}
+
+// OAIModelList is the response format for GET /v1/models (OpenAI format).
+type OAIModelList struct {
+	Object string     `json:"object"`
+	Data   []OAIModel `json:"data"`
+}
+
+// OAIModel represents a single model entry in OpenAI format.
+type OAIModel struct {
+	ID      string `json:"id"`
+	Object  string `json:"object"`
+	Created int64  `json:"created"`
+	OwnedBy string `json:"owned_by"`
 }
 
 // ── Error Types ──────────────────────────────────────────────────

@@ -214,6 +214,11 @@ func TranslateResponse(oaiResp *OAIResponse, requestModel string) *AnthropicResp
 	content := []ContentBlock{}
 	hasToolCalls := len(msg.ToolCalls) > 0
 
+	// Map reasoning_content → thinking block
+	if msg.ReasoningContent != "" {
+		content = append(content, ContentBlock{Type: "thinking", Text: msg.ReasoningContent})
+	}
+
 	if len(msg.Content) > 0 && !hasToolCalls {
 		var contentStr string
 		if err := json.Unmarshal(msg.Content, &contentStr); err == nil && contentStr != "" {
@@ -264,6 +269,33 @@ func TranslateResponse(oaiResp *OAIResponse, requestModel string) *AnthropicResp
 		ID: id, Type: "message", Role: "assistant",
 		Content: content, Model: requestModel, StopReason: stopReason, Usage: usage,
 	}
+}
+
+// TranslateModelList converts an OpenAI model list response to Anthropic format.
+func TranslateModelList(oaiList *OAIModelList) *AnthropicModelList {
+	models := make([]AnthropicModel, len(oaiList.Data))
+	for i, m := range oaiList.Data {
+		createdAt := ""
+		if m.Created > 0 {
+			createdAt = time.Unix(m.Created, 0).UTC().Format(time.RFC3339)
+		}
+		models[i] = AnthropicModel{
+			ID:          m.ID,
+			Type:        "model",
+			DisplayName: m.ID,
+			CreatedAt:   createdAt,
+		}
+	}
+
+	resp := &AnthropicModelList{
+		Data:    models,
+		HasMore: false,
+	}
+	if len(models) > 0 {
+		resp.FirstID = models[0].ID
+		resp.LastID = models[len(models)-1].ID
+	}
+	return resp
 }
 
 func getOrDefault(val, def string) string {
