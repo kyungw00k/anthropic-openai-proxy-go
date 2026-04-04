@@ -9,8 +9,10 @@ Use this with [anthropic-sdk-go](https://github.com/anthropics/anthropic-sdk-go)
 - **Translate mode** — Converts Anthropic Messages API ↔ OpenAI Chat Completions format
 - **Passthrough mode** — Forwards Anthropic requests unchanged to an upstream endpoint
 - **Streaming support** — Full SSE streaming translation with state machine
+- **Thinking/Reasoning** — Maps OpenAI `reasoning_content` to Anthropic `thinking` blocks
 - **Tool use** — Translates tool_use/tool_result between formats
 - **Image support** — Base64 image content block translation
+- **Model listing** — `GET /v1/models` with format translation
 - **Model mapping** — Configurable model name translation
 - **Zero dependencies** — Standard library only
 
@@ -103,12 +105,14 @@ proxy.NewPassthroughServer(baseURL, authToken string, opts ...Option) *Server
 | Method | Path | Description |
 |--------|------|-------------|
 | POST | `/v1/messages` | Proxy handler |
+| GET | `/v1/models` | Model list (translated in translate mode, forwarded in passthrough) |
 | GET | `/health` | Health check |
 
 ## Translation Reference
 
 | Anthropic | OpenAI |
 |-----------|--------|
+| `thinking` content block | `reasoning_content` field |
 | `tool_use` content block | `tool_calls` array |
 | `tool_result` content block | `tool` role message |
 | `image` content block | `image_url` content |
@@ -116,6 +120,7 @@ proxy.NewPassthroughServer(baseURL, authToken string, opts ...Option) *Server
 | `stop_reason: "tool_use"` | `finish_reason: "tool_calls"` |
 | `stop_reason: "end_turn"` | `finish_reason: "stop"` |
 | `stop_reason: "max_tokens"` | `finish_reason: "length"` |
+| `GET /v1/models` (Anthropic format) | `GET /v1/models` (OpenAI format) |
 
 ## License
 
