@@ -1,0 +1,10 @@
+# Build output
+/daemon
+/testproxy
+
+# Local agent / IDE state
+/.claude/
+
+# Go test/coverage artifacts
+*.out
+*.test
