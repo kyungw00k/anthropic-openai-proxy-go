@@ -336,9 +336,13 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 		case "length":
 			state.StopReason = "max_tokens"
 		case "stop":
-			if state.HasToolCalls {
+			switch {
+			case state.HasToolCalls:
 				state.StopReason = "tool_use"
-			} else {
+			case chunk.Choices[0].StopReason != "":
+				state.StopReason = "stop_sequence"
+				state.StopSequence = chunk.Choices[0].StopReason
+			default:
 				state.StopReason = "end_turn"
 			}
 		default:

@@ -285,11 +285,29 @@ func (s *Server) handleStreaming(w http.ResponseWriter, resp *http.Response, req
 	reader := bufio.NewReader(resp.Body)
 	buffer := ""
 
+	flush := func() {
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+	}
+
+	emitStreamError := func(msg string) {
+		w.Write([]byte(SSE("error", StreamErrorEvent{ //nolint:errcheck
+			Type: "error",
+			Error: ErrorDetails{
+				Type:    errorTypeForStatus(http.StatusBadGateway),
+				Message: msg,
+			},
+		})))
+		flush()
+	}
+
 	for {
 		line, err := reader.ReadString('\n')
 		if err != nil {
 			if err != io.EOF {
 				log.Printf("[proxy] stream read error: %v", err)
+				emitStreamError(fmt.Sprintf("upstream stream error: %v", err))
 			}
 			break
 		}
@@ -583,8 +601,5 @@ func (s *Server) applyAnthropicAuth(upstreamReq, r *http.Request) {
 func (s *Server) sendError(w http.ResponseWriter, statusCode int, message string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(statusCode)
-	json.NewEncoder(w).Encode(ErrorResponse{ //nolint:errcheck
-		Type:  "error",
-		Error: ErrorDetails{Type: "api_error", Message: message},
-	})
+	json.NewEncoder(w).Encode(NewError(statusCode, message)) //nolint:errcheck
 }

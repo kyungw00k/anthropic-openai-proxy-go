@@ -191,7 +191,31 @@ func TranslateRequest(body *AnthropicRequest, mapModel ModelMapper) (*OAIRequest
 		req.ToolChoice = "auto"
 	}
 
+	if body.ToolChoice != nil && body.ToolChoice.DisableParallelToolUse {
+		f := false
+		req.ParallelToolCalls = &f
+	}
+
+	if body.Thinking != nil && body.Thinking.Type == "enabled" {
+		req.ChatTemplateKwargs = mergeThinkingKwargs(req.ChatTemplateKwargs, body.Thinking)
+	}
+
 	return req, nil
+}
+
+// mergeThinkingKwargs merges Anthropic's `thinking` config into vLLM's
+// `chat_template_kwargs` (preserving any existing keys).
+func mergeThinkingKwargs(existing json.RawMessage, t *AnthropicThinkingConfig) json.RawMessage {
+	kw := map[string]interface{}{}
+	if len(existing) > 0 {
+		_ = json.Unmarshal(existing, &kw)
+	}
+	kw["enable_thinking"] = true
+	if t.BudgetTokens > 0 {
+		kw["thinking_budget"] = t.BudgetTokens
+	}
+	out, _ := json.Marshal(kw)
+	return out
 }
 
 // appendConvertedBlocks converts a multi-block Anthropic message into one or
@@ -229,7 +253,11 @@ func appendConvertedBlocks(out []OAIMessage, role string, blocks []ContentBlock)
 		case "redacted_thinking":
 			// Safety-filtered, opaque content. Skip on the OpenAI side but
 			// accept on input so SDK echo doesn't fail validation.
-		case "tool_use":
+		case "tool_use", "server_tool_use":
+			// server_tool_use (e.g. web_search) is rendered as a regular
+			// function tool_call when forwarded to an OpenAI-compatible
+			// gateway. The gateway will only succeed if it knows the tool;
+			// otherwise it will surface an error, which is the right thing.
 			toolCalls = append(toolCalls, OAIToolCall{
 				ID:   block.ID,
 				Type: "function",
@@ -238,7 +266,7 @@ func appendConvertedBlocks(out []OAIMessage, role string, blocks []ContentBlock)
 					Arguments: string(block.Input),
 				},
 			})
-		case "tool_result":
+		case "tool_result", "web_search_tool_result":
 			out = appendToolResult(out, role, block, &textParts, &imageParts)
 		case "tool_reference":
 			// Expanded inside tool_result handling; ignore at top level.
@@ -433,6 +461,7 @@ func TranslateResponse(oaiResp *OAIResponse, requestModel string) *AnthropicResp
 	}
 
 	stopReason := "end_turn"
+	var stopSequence *string
 	switch choice.FinishReason {
 	case "tool_calls", "function_call":
 		stopReason = "tool_use"
@@ -441,6 +470,12 @@ func TranslateResponse(oaiResp *OAIResponse, requestModel string) *AnthropicResp
 	case "stop":
 		if hasToolCalls {
 			stopReason = "tool_use"
+		} else if choice.StopReason != "" {
+			// vLLM populates stop_reason on the choice with the matched stop
+			// string; surface it as Anthropic's stop_sequence.
+			stopReason = "stop_sequence"
+			s := choice.StopReason
+			stopSequence = &s
 		}
 	}
 
@@ -457,7 +492,8 @@ func TranslateResponse(oaiResp *OAIResponse, requestModel string) *AnthropicResp
 
 	return &AnthropicResponse{
 		ID: id, Type: "message", Role: "assistant",
-		Content: content, Model: requestModel, StopReason: stopReason, Usage: usage,
+		Content: content, Model: requestModel, StopReason: stopReason,
+		StopSequence: stopSequence, Usage: usage,
 		KVTransferParams: oaiResp.KVTransferParams,
 	}
 }

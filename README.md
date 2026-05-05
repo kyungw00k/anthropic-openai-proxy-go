@@ -9,16 +9,19 @@ Use this with [anthropic-sdk-go](https://github.com/anthropics/anthropic-sdk-go)
 - **Translate mode** — Converts Anthropic Messages API ↔ OpenAI Chat Completions format
 - **Passthrough mode** — Forwards Anthropic requests unchanged to an upstream endpoint
 - **Streaming support** — Full SSE streaming with `signature_delta` for thinking blocks
-- **Thinking/Reasoning** — Maps OpenAI `reasoning_content`/`reasoning` ↔ Anthropic `thinking` (with signature)
-- **Tool use** — Translates `tool_use`/`tool_result`/`tool_choice` (auto/any/tool/none) between formats
-- **Image support** — Both base64 and URL image sources
-- **`redacted_thinking`** — Accepted on input (so SDK echo round-trips work)
-- **Sampling parameters** — `top_k`, `top_p`, `temperature`, `stop_sequences`, `metadata`
+- **Spec-correct errors** — HTTP-status-driven `error.type` mapping (`invalid_request_error`, `authentication_error`, `rate_limit_error`, `overloaded_error`, …) with `request_id`
+- **SDK-safe content blocks** — empty `text:""` and `thinking:""` preserved on `content_block_start` for streaming accumulation
+- **Thinking/Reasoning** — `reasoning_content`/`reasoning` ↔ `thinking` (with signature); request-side `thinking` config merges into `chat_template_kwargs`
+- **Tool use** — `tool_use`, `tool_result`, `tool_choice` (auto/any/tool/none + `disable_parallel_tool_use`)
+- **Image support** — both base64 and URL image sources
+- **Echo round-trips** — accepts `redacted_thinking`, `server_tool_use`, `web_search_tool_result`, and citations on input
+- **Sampling parameters** — `top_k`, `top_p`, `temperature`, `stop_sequences`, `metadata`, `stop_sequence` (with vLLM matched-stop)
 - **Token counting** — `POST /v1/messages/count_tokens` (forwards to upstream `/tokenize` in translate mode)
 - **Model listing** — `GET /v1/models` with format translation
-- **Model mapping** — Configurable model name translation
+- **Model mapping** — configurable model name translation
 - **vLLM extensions** — `kv_transfer_params`, `chat_template_kwargs`, `defer_loading` forwarded transparently
-- **Zero dependencies** — Standard library only
+- **Mid-stream errors** — fatal upstream errors emit `event: error` instead of silently dropping
+- **Zero dependencies** — standard library only
 
 ## Install
 

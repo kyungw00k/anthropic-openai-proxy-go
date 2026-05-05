@@ -5,27 +5,42 @@
 // Based on github.com/vruru/anthropic-openai-proxy (MIT License).
 package proxy
 
-import "encoding/json"
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"time"
+)
 
 // ── Anthropic Types ──────────────────────────────────────────────
 
 type AnthropicRequest struct {
-	Model         string               `json:"model"`
-	System        json.RawMessage      `json:"system,omitempty"`
-	Messages      []AnthropicMessage   `json:"messages"`
-	Tools         []AnthropicTool      `json:"tools,omitempty"`
-	ToolChoice    *AnthropicToolChoice `json:"tool_choice,omitempty"`
-	Stream        bool                 `json:"stream,omitempty"`
-	MaxTokens     int                  `json:"max_tokens,omitempty"`
-	Temperature   *float64             `json:"temperature,omitempty"`
-	TopP          *float64             `json:"top_p,omitempty"`
-	TopK          *int                 `json:"top_k,omitempty"`
-	StopSequences []string             `json:"stop_sequences,omitempty"`
-	Metadata      json.RawMessage      `json:"metadata,omitempty"`
+	Model         string                  `json:"model"`
+	System        json.RawMessage         `json:"system,omitempty"`
+	Messages      []AnthropicMessage      `json:"messages"`
+	Tools         []AnthropicTool         `json:"tools,omitempty"`
+	ToolChoice    *AnthropicToolChoice    `json:"tool_choice,omitempty"`
+	Thinking      *AnthropicThinkingConfig `json:"thinking,omitempty"`
+	Stream        bool                    `json:"stream,omitempty"`
+	MaxTokens     int                     `json:"max_tokens,omitempty"`
+	Temperature   *float64                `json:"temperature,omitempty"`
+	TopP          *float64                `json:"top_p,omitempty"`
+	TopK          *int                    `json:"top_k,omitempty"`
+	StopSequences []string                `json:"stop_sequences,omitempty"`
+	Metadata      json.RawMessage         `json:"metadata,omitempty"`
 
 	// vLLM-specific passthrough fields (forwarded to gateway)
 	KVTransferParams   json.RawMessage `json:"kv_transfer_params,omitempty"`
 	ChatTemplateKwargs json.RawMessage `json:"chat_template_kwargs,omitempty"`
+}
+
+// AnthropicThinkingConfig enables/disables extended thinking on the request.
+// Type is "enabled" or "disabled".
+type AnthropicThinkingConfig struct {
+	Type         string `json:"type"`
+	BudgetTokens int    `json:"budget_tokens,omitempty"`
 }
 
 type AnthropicMessage struct {
@@ -41,15 +56,18 @@ type ContentBlock struct {
 	// text
 	Text string `json:"text,omitempty"`
 
+	// text with citations (e.g. web_search_result_location)
+	Citations []Citation `json:"citations,omitempty"`
+
 	// image
 	Source *ImageSource `json:"source,omitempty"`
 
-	// tool_use
+	// tool_use / server_tool_use
 	ID    string          `json:"id,omitempty"`
 	Name  string          `json:"name,omitempty"`
 	Input json.RawMessage `json:"input,omitempty"`
 
-	// tool_result
+	// tool_result / web_search_tool_result
 	ToolUseID string          `json:"tool_use_id,omitempty"`
 	Content   json.RawMessage `json:"content,omitempty"`
 	IsError   *bool           `json:"is_error,omitempty"`
@@ -63,6 +81,46 @@ type ContentBlock struct {
 
 	// tool_reference
 	ToolName string `json:"tool_name,omitempty"`
+}
+
+// MarshalJSON serializes a ContentBlock and ensures the SDK-required fields
+// for streaming accumulation are always present even when empty. Specifically:
+//   - text blocks always emit `text` (default "")
+//   - thinking blocks always emit `thinking` (default "")
+//
+// Without this, anthropic-sdk-go's content_block_start handler skips
+// initialization and later text_delta/thinking_delta events fail to attach.
+func (cb ContentBlock) MarshalJSON() ([]byte, error) {
+	type alias ContentBlock
+	raw, err := json.Marshal(alias(cb))
+	if err != nil {
+		return nil, err
+	}
+	switch cb.Type {
+	case "text", "thinking":
+		// Fast path: field already present (non-empty).
+		key := cb.Type
+		var probe map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &probe); err != nil {
+			return raw, nil
+		}
+		if _, ok := probe[key]; ok {
+			return raw, nil
+		}
+		probe[key] = json.RawMessage(`""`)
+		return json.Marshal(probe)
+	}
+	return raw, nil
+}
+
+// Citation represents a citation attached to a text block (e.g. results from
+// the web_search built-in tool).
+type Citation struct {
+	Type           string `json:"type"`
+	URL            string `json:"url,omitempty"`
+	Title          string `json:"title,omitempty"`
+	EncryptedIndex string `json:"encrypted_index,omitempty"`
+	CitedText      string `json:"cited_text,omitempty"`
 }
 
 // ImageSource represents an Anthropic image source. Either base64 (with
@@ -84,8 +142,9 @@ type AnthropicTool struct {
 // AnthropicToolChoice represents the tool_choice request field.
 // Type is one of "auto", "any", "tool", "none".
 type AnthropicToolChoice struct {
-	Type string `json:"type"`
-	Name string `json:"name,omitempty"`
+	Type                   string `json:"type"`
+	Name                   string `json:"name,omitempty"`
+	DisableParallelToolUse bool   `json:"disable_parallel_tool_use,omitempty"`
 }
 
 type AnthropicResponse struct {
@@ -137,6 +196,7 @@ type OAIRequest struct {
 	Messages            []OAIMessage      `json:"messages"`
 	Tools               []OAITool         `json:"tools,omitempty"`
 	ToolChoice          interface{}       `json:"tool_choice,omitempty"`
+	ParallelToolCalls   *bool             `json:"parallel_tool_calls,omitempty"`
 	Stream              bool              `json:"stream,omitempty"`
 	StreamOptions       *OAIStreamOptions `json:"stream_options,omitempty"`
 	MaxTokens           int               `json:"max_tokens,omitempty"`
@@ -224,6 +284,9 @@ type OAIChoice struct {
 	Index        int        `json:"index"`
 	Message      OAIMessage `json:"message"`
 	FinishReason string     `json:"finish_reason"`
+	// StopReason is a vLLM extension that carries the matched stop string
+	// when finish_reason is "stop" because of a stop_sequences match.
+	StopReason string `json:"stop_reason,omitempty"`
 }
 
 type OAIUsage struct {
@@ -242,6 +305,8 @@ type OAIStreamChoice struct {
 	Index        int      `json:"index"`
 	Delta        OAIDelta `json:"delta"`
 	FinishReason string   `json:"finish_reason,omitempty"`
+	// StopReason is a vLLM extension carrying the matched stop string.
+	StopReason string `json:"stop_reason,omitempty"`
 }
 
 type OAIDelta struct {
@@ -338,6 +403,11 @@ type MessageStopEvent struct {
 	Type string `json:"type"`
 }
 
+// PingEvent is a keepalive event Anthropic sends every ~30s during long streams.
+type PingEvent struct {
+	Type string `json:"type"`
+}
+
 // StreamErrorEvent is emitted as `event: error` when the proxy encounters
 // a fatal error mid-stream.
 type StreamErrorEvent struct {
@@ -380,11 +450,57 @@ type OAIModel struct {
 // ── Error Types ──────────────────────────────────────────────────
 
 type ErrorResponse struct {
-	Type  string       `json:"type"`
-	Error ErrorDetails `json:"error"`
+	Type      string       `json:"type"`
+	Error     ErrorDetails `json:"error"`
+	RequestID string       `json:"request_id,omitempty"`
 }
 
 type ErrorDetails struct {
 	Type    string `json:"type"`
 	Message string `json:"message"`
+}
+
+// errorTypeForStatus returns the Anthropic error.type string corresponding to
+// an HTTP status code, per https://docs.anthropic.com/en/api/errors.
+func errorTypeForStatus(code int) string {
+	switch code {
+	case http.StatusBadRequest:
+		return "invalid_request_error"
+	case http.StatusUnauthorized:
+		return "authentication_error"
+	case http.StatusForbidden:
+		return "permission_error"
+	case http.StatusNotFound:
+		return "not_found_error"
+	case http.StatusTooManyRequests:
+		return "rate_limit_error"
+	case http.StatusServiceUnavailable, 529:
+		return "overloaded_error"
+	default:
+		return "api_error"
+	}
+}
+
+// generateRequestID returns a `req_<hex>` request identifier suitable for the
+// `request_id` field of an error response.
+func generateRequestID() string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("req_%d", time.Now().UnixNano())
+	}
+	return "req_" + hex.EncodeToString(b[:])
+}
+
+// NewError constructs an Anthropic-shaped error response for the given HTTP
+// status code, mapping the code to the proper error.type and attaching a
+// fresh request_id.
+func NewError(code int, message string) ErrorResponse {
+	return ErrorResponse{
+		Type: "error",
+		Error: ErrorDetails{
+			Type:    errorTypeForStatus(code),
+			Message: message,
+		},
+		RequestID: generateRequestID(),
+	}
 }
