@@ -13,10 +13,14 @@ type StreamState struct {
 	BlockIndex           int
 	ToolBlockStarted     bool
 	OutputTokens         int
+	InputTokens          int
 	StopReason           string
+	StopSequence         string
 	TextBuffer           string
+	TextBlockStarted     bool
 	ReasoningBuffer      string
 	ThinkingBlockStarted bool
+	ThinkingSignature    string
 	HasToolCalls         bool
 	ToolArgsReplace      map[int]string
 	ToolArgsAppend       map[int]string
@@ -62,6 +66,65 @@ func ResolveArgs(replaceVal, appendVal string) string {
 	return appendVal
 }
 
+// closeThinkingBlock emits the trailing signature_delta + content_block_stop
+// for an open thinking block.
+func closeThinkingBlock(state *StreamState) string {
+	if !state.ThinkingBlockStarted {
+		return ""
+	}
+	out := ""
+	if state.ThinkingSignature != "" {
+		out += SSE("content_block_delta", ContentBlockDeltaEvent{
+			Type:  "content_block_delta",
+			Index: state.BlockIndex,
+			Delta: DeltaBlock{Type: "signature_delta", Signature: state.ThinkingSignature},
+		})
+	}
+	out += SSE("content_block_stop", ContentBlockStopEvent{
+		Type: "content_block_stop", Index: state.BlockIndex,
+	})
+	state.BlockIndex++
+	state.ThinkingBlockStarted = false
+	state.ThinkingSignature = ""
+	return out
+}
+
+// closeTextBlock emits content_block_stop for an open text block.
+func closeTextBlock(state *StreamState) string {
+	if !state.TextBlockStarted {
+		return ""
+	}
+	out := SSE("content_block_stop", ContentBlockStopEvent{
+		Type: "content_block_stop", Index: state.BlockIndex,
+	})
+	state.BlockIndex++
+	state.TextBlockStarted = false
+	return out
+}
+
+// closeToolBlock flushes accumulated arguments and emits content_block_stop.
+func closeToolBlock(state *StreamState) string {
+	if !state.ToolBlockStarted {
+		return ""
+	}
+	out := ""
+	idx := state.CurrentToolIdx
+	finalArgs := ResolveArgs(state.ToolArgsReplace[idx], state.ToolArgsAppend[idx])
+	if len(finalArgs) > 0 {
+		out += SSE("content_block_delta", ContentBlockDeltaEvent{
+			Type:  "content_block_delta",
+			Index: state.BlockIndex,
+			Delta: DeltaBlock{Type: "input_json_delta", PartialJSON: finalArgs},
+		})
+	}
+	out += SSE("content_block_stop", ContentBlockStopEvent{
+		Type: "content_block_stop", Index: state.BlockIndex,
+	})
+	state.BlockIndex++
+	state.ToolBlockStarted = false
+	return out
+}
+
 // TranslateStreamChunk converts an OpenAI SSE chunk to Anthropic SSE format.
 func TranslateStreamChunk(line, requestModel string, state *StreamState) string {
 	if !strings.HasPrefix(line, "data: ") {
@@ -73,69 +136,48 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 	// Handle [DONE]
 	if data == "[DONE]" {
 		out := ""
+		out += closeToolBlock(state)
+		out += closeThinkingBlock(state)
 
-		// Flush and close any open tool block
-		if state.ToolBlockStarted {
-			idx := state.CurrentToolIdx
-			finalArgs := ResolveArgs(state.ToolArgsReplace[idx], state.ToolArgsAppend[idx])
-			if len(finalArgs) > 0 {
-				out += SSE("content_block_delta", ContentBlockDeltaEvent{
-					Type: "content_block_delta", Index: state.BlockIndex,
-					Delta: DeltaBlock{Type: "input_json_delta", PartialJSON: finalArgs},
+		if !state.HasToolCalls {
+			if state.TextBlockStarted {
+				out += closeTextBlock(state)
+			} else if strings.TrimSpace(state.TextBuffer) != "" {
+				// Edge case: buffered text never opened a block — open and close now.
+				out += SSE("content_block_start", ContentBlockStartEvent{
+					Type: "content_block_start", Index: state.BlockIndex,
+					ContentBlock: ContentBlock{Type: "text", Text: ""},
 				})
+				out += SSE("content_block_delta", ContentBlockDeltaEvent{
+					Type:  "content_block_delta",
+					Index: state.BlockIndex,
+					Delta: DeltaBlock{Type: "text_delta", Text: state.TextBuffer},
+				})
+				out += SSE("content_block_stop", ContentBlockStopEvent{
+					Type: "content_block_stop", Index: state.BlockIndex,
+				})
+				state.BlockIndex++
 			}
-			out += SSE("content_block_stop", ContentBlockStopEvent{
-				Type: "content_block_stop", Index: state.BlockIndex,
-			})
-			state.BlockIndex++
-			state.ToolBlockStarted = false
 		}
 
-		// Flush buffered reasoning as thinking block
-		if state.ThinkingBlockStarted {
-			out += SSE("content_block_stop", ContentBlockStopEvent{
-				Type: "content_block_stop", Index: state.BlockIndex,
-			})
-			state.BlockIndex++
-			state.ThinkingBlockStarted = false
-		} else if strings.TrimSpace(state.ReasoningBuffer) != "" {
-			out += SSE("content_block_start", ContentBlockStartEvent{
-				Type: "content_block_start", Index: state.BlockIndex,
-				ContentBlock: ContentBlock{Type: "thinking", Text: ""},
-			})
-			out += SSE("content_block_delta", ContentBlockDeltaEvent{
-				Type: "content_block_delta", Index: state.BlockIndex,
-				Delta: DeltaBlock{Type: "thinking_delta", Text: state.ReasoningBuffer},
-			})
-			out += SSE("content_block_stop", ContentBlockStopEvent{
-				Type: "content_block_stop", Index: state.BlockIndex,
-			})
-			state.BlockIndex++
-		}
-
-		// Flush buffered text only if no tool calls were seen
-		if strings.TrimSpace(state.TextBuffer) != "" && !state.HasToolCalls {
-			out += SSE("content_block_start", ContentBlockStartEvent{
-				Type: "content_block_start", Index: state.BlockIndex,
-				ContentBlock: ContentBlock{Type: "text", Text: ""},
-			})
-			out += SSE("content_block_delta", ContentBlockDeltaEvent{
-				Type: "content_block_delta", Index: state.BlockIndex,
-				Delta: DeltaBlock{Type: "text_delta", Text: state.TextBuffer},
-			})
-			out += SSE("content_block_stop", ContentBlockStopEvent{
-				Type: "content_block_stop", Index: state.BlockIndex,
-			})
-			state.BlockIndex++
+		var stopSeqPtr *string
+		if state.StopSequence != "" {
+			s := state.StopSequence
+			stopSeqPtr = &s
 		}
 
 		out += SSE("message_delta", MessageDeltaEvent{
-			Type:  "message_delta",
-			Delta: MessageDelta{StopReason: state.StopReason},
-			Usage: MessageDeltaUsage{OutputTokens: state.OutputTokens},
+			Type: "message_delta",
+			Delta: MessageDelta{
+				StopReason:   state.StopReason,
+				StopSequence: stopSeqPtr,
+			},
+			Usage: MessageDeltaUsage{
+				InputTokens:  state.InputTokens,
+				OutputTokens: state.OutputTokens,
+			},
 		})
 		out += SSE("message_stop", MessageStopEvent{Type: "message_stop"})
-
 		return out
 	}
 
@@ -145,14 +187,9 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 		return ""
 	}
 
-	if len(chunk.Choices) == 0 {
-		return ""
-	}
-
-	delta := chunk.Choices[0].Delta
 	out := ""
 
-	// Send message_start
+	// Send message_start on the first chunk.
 	if !state.Started {
 		state.Started = true
 		state.BlockIndex = 0
@@ -166,10 +203,8 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 		if msgID == "" {
 			msgID = fmt.Sprintf("msg_%d", time.Now().UnixNano()/1000000)
 		}
-
-		inputTokens := 0
 		if chunk.Usage != nil {
-			inputTokens = chunk.Usage.PromptTokens
+			state.InputTokens = chunk.Usage.PromptTokens
 		}
 
 		out += SSE("message_start", MessageStartEvent{
@@ -177,37 +212,36 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 			Message: MessageStartEventMessage{
 				ID: msgID, Type: "message", Role: "assistant",
 				Content: []ContentBlock{}, Model: requestModel,
-				Usage: MessageStartUsage{InputTokens: inputTokens},
+				Usage: MessageStartUsage{InputTokens: state.InputTokens},
 			},
 		})
 	}
 
-	// Helper to flush tool block
-	flushToolBlock := func() string {
-		if !state.ToolBlockStarted {
-			return ""
+	// Final chunk (usage-only, no choices).
+	if len(chunk.Choices) == 0 {
+		if chunk.Usage != nil {
+			state.InputTokens = chunk.Usage.PromptTokens
+			if chunk.Usage.CompletionTokens > 0 {
+				state.OutputTokens = chunk.Usage.CompletionTokens
+			}
 		}
-		flush := ""
-		idx := state.CurrentToolIdx
-		finalArgs := ResolveArgs(state.ToolArgsReplace[idx], state.ToolArgsAppend[idx])
-		if len(finalArgs) > 0 {
-			flush += SSE("content_block_delta", ContentBlockDeltaEvent{
-				Type: "content_block_delta", Index: state.BlockIndex,
-				Delta: DeltaBlock{Type: "input_json_delta", PartialJSON: finalArgs},
-			})
-		}
-		flush += SSE("content_block_stop", ContentBlockStopEvent{
-			Type: "content_block_stop", Index: state.BlockIndex,
-		})
-		state.BlockIndex++
-		state.ToolBlockStarted = false
-		return flush
+		return out
 	}
 
-	// Handle tool calls
+	delta := chunk.Choices[0].Delta
+
+	// Tool calls.
 	if len(delta.ToolCalls) > 0 {
 		state.HasToolCalls = true
 		state.TextBuffer = ""
+
+		// Close text/thinking blocks before opening a tool block.
+		if state.TextBlockStarted {
+			out += closeTextBlock(state)
+		}
+		if state.ThinkingBlockStarted {
+			out += closeThinkingBlock(state)
+		}
 
 		for _, tc := range delta.ToolCalls {
 			tcIdx := tc.Index
@@ -215,9 +249,8 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 				tcIdx = state.CurrentToolIdx
 			}
 
-			// New tool call
 			if tc.Function.Name != "" {
-				out += flushToolBlock()
+				out += closeToolBlock(state)
 
 				toolID := tc.ID
 				if toolID == "" {
@@ -240,7 +273,6 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 				})
 			}
 
-			// Accumulate arguments
 			if tc.Function.Arguments != "" {
 				state.ToolArgsReplace[tcIdx] = tc.Function.Arguments
 				state.ToolArgsAppend[tcIdx] += tc.Function.Arguments
@@ -248,56 +280,81 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 		}
 	}
 
-	// Handle reasoning_content → thinking block (streamed incrementally)
-	if delta.ReasoningContent != "" {
+	// Reasoning (thinking) deltas.
+	if reasoning := delta.ReasoningText(); reasoning != "" {
 		if !state.ThinkingBlockStarted {
+			// Close any other open block first.
+			if state.TextBlockStarted {
+				out += closeTextBlock(state)
+			}
+			if state.ToolBlockStarted {
+				out += closeToolBlock(state)
+			}
 			state.ThinkingBlockStarted = true
+			state.ThinkingSignature = newSignature()
 			out += SSE("content_block_start", ContentBlockStartEvent{
 				Type: "content_block_start", Index: state.BlockIndex,
-				ContentBlock: ContentBlock{Type: "thinking", Text: ""},
+				ContentBlock: ContentBlock{Type: "thinking", Thinking: ""},
 			})
 		}
 		out += SSE("content_block_delta", ContentBlockDeltaEvent{
-			Type: "content_block_delta", Index: state.BlockIndex,
-			Delta: DeltaBlock{Type: "thinking_delta", Text: delta.ReasoningContent},
+			Type:  "content_block_delta",
+			Index: state.BlockIndex,
+			Delta: DeltaBlock{Type: "thinking_delta", Thinking: reasoning},
 		})
-		state.ReasoningBuffer += delta.ReasoningContent
-		state.OutputTokens++
+		state.ReasoningBuffer += reasoning
 	}
 
-	// Handle text content - buffer only
+	// Text content deltas.
 	if delta.Content != "" {
-		// Close thinking block before text starts
 		if state.ThinkingBlockStarted {
-			out += SSE("content_block_stop", ContentBlockStopEvent{
-				Type: "content_block_stop", Index: state.BlockIndex,
-			})
-			state.BlockIndex++
-			state.ThinkingBlockStarted = false
+			out += closeThinkingBlock(state)
 		}
+		if state.ToolBlockStarted {
+			out += closeToolBlock(state)
+		}
+		if !state.TextBlockStarted {
+			state.TextBlockStarted = true
+			out += SSE("content_block_start", ContentBlockStartEvent{
+				Type: "content_block_start", Index: state.BlockIndex,
+				ContentBlock: ContentBlock{Type: "text", Text: ""},
+			})
+		}
+		out += SSE("content_block_delta", ContentBlockDeltaEvent{
+			Type:  "content_block_delta",
+			Index: state.BlockIndex,
+			Delta: DeltaBlock{Type: "text_delta", Text: delta.Content},
+		})
 		state.TextBuffer += delta.Content
-		state.OutputTokens++
 	}
 
-	// Handle finish reason
-	if chunk.Choices[0].FinishReason != "" {
-		fr := chunk.Choices[0].FinishReason
+	// Finish reason and stop sequence.
+	if fr := chunk.Choices[0].FinishReason; fr != "" {
 		switch fr {
 		case "tool_calls", "function_call":
 			state.StopReason = "tool_use"
 		case "length":
 			state.StopReason = "max_tokens"
-		default:
+		case "stop":
 			if state.HasToolCalls {
 				state.StopReason = "tool_use"
 			} else {
 				state.StopReason = "end_turn"
 			}
+		default:
+			if state.HasToolCalls {
+				state.StopReason = "tool_use"
+			}
 		}
 	}
 
-	if chunk.Usage != nil && chunk.Usage.CompletionTokens > 0 {
-		state.OutputTokens = chunk.Usage.CompletionTokens
+	if chunk.Usage != nil {
+		if chunk.Usage.PromptTokens > 0 {
+			state.InputTokens = chunk.Usage.PromptTokens
+		}
+		if chunk.Usage.CompletionTokens > 0 {
+			state.OutputTokens = chunk.Usage.CompletionTokens
+		}
 	}
 
 	return out

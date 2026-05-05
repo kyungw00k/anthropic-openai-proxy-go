@@ -10,15 +10,22 @@ import "encoding/json"
 // ── Anthropic Types ──────────────────────────────────────────────
 
 type AnthropicRequest struct {
-	Model         string             `json:"model"`
-	System        json.RawMessage    `json:"system,omitempty"`
-	Messages      []AnthropicMessage `json:"messages"`
-	Tools         []AnthropicTool    `json:"tools,omitempty"`
-	Stream        bool               `json:"stream,omitempty"`
-	MaxTokens     int                `json:"max_tokens,omitempty"`
-	Temperature   *float64           `json:"temperature,omitempty"`
-	TopP          *float64           `json:"top_p,omitempty"`
-	StopSequences []string           `json:"stop_sequences,omitempty"`
+	Model         string               `json:"model"`
+	System        json.RawMessage      `json:"system,omitempty"`
+	Messages      []AnthropicMessage   `json:"messages"`
+	Tools         []AnthropicTool      `json:"tools,omitempty"`
+	ToolChoice    *AnthropicToolChoice `json:"tool_choice,omitempty"`
+	Stream        bool                 `json:"stream,omitempty"`
+	MaxTokens     int                  `json:"max_tokens,omitempty"`
+	Temperature   *float64             `json:"temperature,omitempty"`
+	TopP          *float64             `json:"top_p,omitempty"`
+	TopK          *int                 `json:"top_k,omitempty"`
+	StopSequences []string             `json:"stop_sequences,omitempty"`
+	Metadata      json.RawMessage      `json:"metadata,omitempty"`
+
+	// vLLM-specific passthrough fields (forwarded to gateway)
+	KVTransferParams   json.RawMessage `json:"kv_transfer_params,omitempty"`
+	ChatTemplateKwargs json.RawMessage `json:"chat_template_kwargs,omitempty"`
 }
 
 type AnthropicMessage struct {
@@ -26,27 +33,59 @@ type AnthropicMessage struct {
 	Content json.RawMessage `json:"content"`
 }
 
+// ContentBlock represents an Anthropic content block. Different block types
+// use different subsets of fields.
 type ContentBlock struct {
-	Type      string          `json:"type"`
-	Text      string          `json:"text,omitempty"`
-	Source    *ImageSource    `json:"source,omitempty"`
-	ID        string          `json:"id,omitempty"`
-	Name      string          `json:"name,omitempty"`
-	Input     json.RawMessage `json:"input,omitempty"`
+	Type string `json:"type"`
+
+	// text
+	Text string `json:"text,omitempty"`
+
+	// image
+	Source *ImageSource `json:"source,omitempty"`
+
+	// tool_use
+	ID    string          `json:"id,omitempty"`
+	Name  string          `json:"name,omitempty"`
+	Input json.RawMessage `json:"input,omitempty"`
+
+	// tool_result
 	ToolUseID string          `json:"tool_use_id,omitempty"`
 	Content   json.RawMessage `json:"content,omitempty"`
+	IsError   *bool           `json:"is_error,omitempty"`
+
+	// thinking
+	Thinking  string `json:"thinking,omitempty"`
+	Signature string `json:"signature,omitempty"`
+
+	// redacted_thinking (safety-filtered, opaque base64)
+	Data string `json:"data,omitempty"`
+
+	// tool_reference
+	ToolName string `json:"tool_name,omitempty"`
 }
 
+// ImageSource represents an Anthropic image source. Either base64 (with
+// MediaType+Data) or URL (with URL) form is used.
 type ImageSource struct {
 	Type      string `json:"type"`
-	MediaType string `json:"media_type"`
-	Data      string `json:"data"`
+	MediaType string `json:"media_type,omitempty"`
+	Data      string `json:"data,omitempty"`
+	URL       string `json:"url,omitempty"`
 }
 
 type AnthropicTool struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	InputSchema json.RawMessage `json:"input_schema,omitempty"`
+	Name         string          `json:"name"`
+	Description  string          `json:"description,omitempty"`
+	InputSchema  json.RawMessage `json:"input_schema,omitempty"`
+	DeferLoading *bool           `json:"defer_loading,omitempty"`
+}
+
+// AnthropicToolChoice represents the tool_choice request field.
+// Type is one of "auto", "any", "tool", "none".
+type AnthropicToolChoice struct {
+	Type string `json:"type"`
+	Name string `json:"name,omitempty"`
 }
 
 type AnthropicResponse struct {
@@ -58,33 +97,94 @@ type AnthropicResponse struct {
 	StopReason   string         `json:"stop_reason"`
 	StopSequence *string        `json:"stop_sequence"`
 	Usage        AnthropicUsage `json:"usage"`
+
+	// vLLM-specific passthrough
+	KVTransferParams json.RawMessage `json:"kv_transfer_params,omitempty"`
 }
 
 type AnthropicUsage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
+	InputTokens             int  `json:"input_tokens"`
+	OutputTokens            int  `json:"output_tokens"`
+	CacheCreationInputTokens *int `json:"cache_creation_input_tokens,omitempty"`
+	CacheReadInputTokens     *int `json:"cache_read_input_tokens,omitempty"`
+}
+
+// AnthropicCountTokensRequest is the body for POST /v1/messages/count_tokens.
+type AnthropicCountTokensRequest struct {
+	Model      string               `json:"model"`
+	Messages   []AnthropicMessage   `json:"messages"`
+	System     json.RawMessage      `json:"system,omitempty"`
+	Tools      []AnthropicTool      `json:"tools,omitempty"`
+	ToolChoice *AnthropicToolChoice `json:"tool_choice,omitempty"`
+
+	ChatTemplateKwargs json.RawMessage `json:"chat_template_kwargs,omitempty"`
+}
+
+// AnthropicCountTokensResponse is the response for POST /v1/messages/count_tokens.
+type AnthropicCountTokensResponse struct {
+	InputTokens       int                         `json:"input_tokens"`
+	ContextManagement *AnthropicContextManagement `json:"context_management,omitempty"`
+}
+
+type AnthropicContextManagement struct {
+	OriginalInputTokens int `json:"original_input_tokens"`
 }
 
 // ── OpenAI Types ─────────────────────────────────────────────────
 
 type OAIRequest struct {
-	Model       string       `json:"model"`
-	Messages    []OAIMessage `json:"messages"`
-	Tools       []OAITool    `json:"tools,omitempty"`
-	Stream      bool         `json:"stream,omitempty"`
-	MaxTokens   int          `json:"max_tokens,omitempty"`
-	Temperature *float64     `json:"temperature,omitempty"`
-	TopP        *float64     `json:"top_p,omitempty"`
-	Stop        []string     `json:"stop,omitempty"`
+	Model               string            `json:"model"`
+	Messages            []OAIMessage      `json:"messages"`
+	Tools               []OAITool         `json:"tools,omitempty"`
+	ToolChoice          interface{}       `json:"tool_choice,omitempty"`
+	Stream              bool              `json:"stream,omitempty"`
+	StreamOptions       *OAIStreamOptions `json:"stream_options,omitempty"`
+	MaxTokens           int               `json:"max_tokens,omitempty"`
+	MaxCompletionTokens int               `json:"max_completion_tokens,omitempty"`
+	Temperature         *float64          `json:"temperature,omitempty"`
+	TopP                *float64          `json:"top_p,omitempty"`
+	TopK                *int              `json:"top_k,omitempty"`
+	Stop                []string          `json:"stop,omitempty"`
+	Metadata            json.RawMessage   `json:"metadata,omitempty"`
+
+	// vLLM-specific passthrough
+	KVTransferParams   json.RawMessage `json:"kv_transfer_params,omitempty"`
+	ChatTemplateKwargs json.RawMessage `json:"chat_template_kwargs,omitempty"`
+}
+
+// OAIStreamOptions controls streaming response behavior.
+type OAIStreamOptions struct {
+	IncludeUsage         bool `json:"include_usage,omitempty"`
+	ContinuousUsageStats bool `json:"continuous_usage_stats,omitempty"`
+}
+
+// OAINamedToolChoice represents tool_choice when a specific function is required.
+type OAINamedToolChoice struct {
+	Type     string                     `json:"type"`
+	Function OAINamedToolChoiceFunction `json:"function"`
+}
+
+type OAINamedToolChoiceFunction struct {
+	Name string `json:"name"`
 }
 
 type OAIMessage struct {
 	Role             string          `json:"role"`
 	Content          json.RawMessage `json:"content,omitempty"`
 	ReasoningContent string          `json:"reasoning_content,omitempty"`
+	Reasoning        string          `json:"reasoning,omitempty"`
 	ToolCalls        []OAIToolCall   `json:"tool_calls,omitempty"`
 	ToolCallID       string          `json:"tool_call_id,omitempty"`
 	Name             string          `json:"name,omitempty"`
+}
+
+// GetReasoning returns the reasoning text from either field name (different
+// OpenAI-compatible backends use different conventions).
+func (m OAIMessage) GetReasoning() string {
+	if m.ReasoningContent != "" {
+		return m.ReasoningContent
+	}
+	return m.Reasoning
 }
 
 type OAIToolCall struct {
@@ -105,9 +205,10 @@ type OAITool struct {
 }
 
 type OAIToolFunction struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	Parameters  json.RawMessage `json:"parameters,omitempty"`
+	Name         string          `json:"name"`
+	Description  string          `json:"description,omitempty"`
+	Parameters   json.RawMessage `json:"parameters,omitempty"`
+	DeferLoading *bool           `json:"defer_loading,omitempty"`
 }
 
 type OAIResponse struct {
@@ -115,6 +216,8 @@ type OAIResponse struct {
 	Object  string      `json:"object"`
 	Choices []OAIChoice `json:"choices"`
 	Usage   *OAIUsage   `json:"usage,omitempty"`
+
+	KVTransferParams json.RawMessage `json:"kv_transfer_params,omitempty"`
 }
 
 type OAIChoice struct {
@@ -145,7 +248,16 @@ type OAIDelta struct {
 	Role             string        `json:"role,omitempty"`
 	Content          string        `json:"content,omitempty"`
 	ReasoningContent string        `json:"reasoning_content,omitempty"`
+	Reasoning        string        `json:"reasoning,omitempty"`
 	ToolCalls        []OAIToolCall `json:"tool_calls,omitempty"`
+}
+
+// ReasoningText returns reasoning content from whichever field the upstream populated.
+func (d OAIDelta) ReasoningText() string {
+	if d.ReasoningContent != "" {
+		return d.ReasoningContent
+	}
+	return d.Reasoning
 }
 
 // ── Anthropic SSE Event Types ────────────────────────────────────
@@ -183,9 +295,21 @@ type ContentBlockDeltaEvent struct {
 	Delta DeltaBlock `json:"delta"`
 }
 
+// DeltaBlock represents a delta inside content_block_delta. Different delta
+// types use different fields.
 type DeltaBlock struct {
-	Type        string `json:"type"`
-	Text        string `json:"text,omitempty"`
+	Type string `json:"type"`
+
+	// text_delta
+	Text string `json:"text,omitempty"`
+
+	// thinking_delta
+	Thinking string `json:"thinking,omitempty"`
+
+	// signature_delta
+	Signature string `json:"signature,omitempty"`
+
+	// input_json_delta
 	PartialJSON string `json:"partial_json,omitempty"`
 }
 
@@ -201,16 +325,24 @@ type MessageDeltaEvent struct {
 }
 
 type MessageDelta struct {
-	StopReason   string  `json:"stop_reason"`
-	StopSequence *string `json:"stop_sequence"`
+	StopReason   string  `json:"stop_reason,omitempty"`
+	StopSequence *string `json:"stop_sequence,omitempty"`
 }
 
 type MessageDeltaUsage struct {
+	InputTokens  int `json:"input_tokens,omitempty"`
 	OutputTokens int `json:"output_tokens"`
 }
 
 type MessageStopEvent struct {
 	Type string `json:"type"`
+}
+
+// StreamErrorEvent is emitted as `event: error` when the proxy encounters
+// a fatal error mid-stream.
+type StreamErrorEvent struct {
+	Type  string       `json:"type"`
+	Error ErrorDetails `json:"error"`
 }
 
 // ── Model List Types ─────────────────────────────────────────────

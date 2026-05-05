@@ -8,12 +8,16 @@ Use this with [anthropic-sdk-go](https://github.com/anthropics/anthropic-sdk-go)
 
 - **Translate mode** — Converts Anthropic Messages API ↔ OpenAI Chat Completions format
 - **Passthrough mode** — Forwards Anthropic requests unchanged to an upstream endpoint
-- **Streaming support** — Full SSE streaming translation with state machine
-- **Thinking/Reasoning** — Maps OpenAI `reasoning_content` to Anthropic `thinking` blocks
-- **Tool use** — Translates tool_use/tool_result between formats
-- **Image support** — Base64 image content block translation
+- **Streaming support** — Full SSE streaming with `signature_delta` for thinking blocks
+- **Thinking/Reasoning** — Maps OpenAI `reasoning_content`/`reasoning` ↔ Anthropic `thinking` (with signature)
+- **Tool use** — Translates `tool_use`/`tool_result`/`tool_choice` (auto/any/tool/none) between formats
+- **Image support** — Both base64 and URL image sources
+- **`redacted_thinking`** — Accepted on input (so SDK echo round-trips work)
+- **Sampling parameters** — `top_k`, `top_p`, `temperature`, `stop_sequences`, `metadata`
+- **Token counting** — `POST /v1/messages/count_tokens` (forwards to upstream `/tokenize` in translate mode)
 - **Model listing** — `GET /v1/models` with format translation
 - **Model mapping** — Configurable model name translation
+- **vLLM extensions** — `kv_transfer_params`, `chat_template_kwargs`, `defer_loading` forwarded transparently
 - **Zero dependencies** — Standard library only
 
 ## Install
@@ -105,6 +109,7 @@ proxy.NewPassthroughServer(baseURL, authToken string, opts ...Option) *Server
 | Method | Path | Description |
 |--------|------|-------------|
 | POST | `/v1/messages` | Proxy handler |
+| POST | `/v1/messages/count_tokens` | Token counting (forwards to upstream `/tokenize` in translate mode) |
 | GET | `/v1/models` | Model list (translated in translate mode, forwarded in passthrough) |
 | GET | `/health` | Health check |
 
@@ -112,14 +117,20 @@ proxy.NewPassthroughServer(baseURL, authToken string, opts ...Option) *Server
 
 | Anthropic | OpenAI |
 |-----------|--------|
-| `thinking` content block | `reasoning_content` field |
+| `thinking` content block (`thinking` + `signature`) | `reasoning_content` / `reasoning` field |
+| `redacted_thinking` (input only) | dropped — accepted but not forwarded |
 | `tool_use` content block | `tool_calls` array |
-| `tool_result` content block | `tool` role message |
-| `image` content block | `image_url` content |
-| `system` (string or blocks) | `system` role message |
+| `tool_result` content block (`user` role) | `tool` role message (+ follow-up `user` message for embedded images) |
+| `tool_choice: auto` / `any` / `none` / `tool` | `tool_choice: "auto"` / `"required"` / `"none"` / `{type:"function",...}` |
+| `image` block (`base64` source) | `image_url` with data URI |
+| `image` block (`url` source) | `image_url` with URL |
+| `system` (string or blocks, billing header stripped) | `system` role message |
+| `top_k`, `metadata`, `kv_transfer_params`, `chat_template_kwargs` | forwarded as-is |
 | `stop_reason: "tool_use"` | `finish_reason: "tool_calls"` |
 | `stop_reason: "end_turn"` | `finish_reason: "stop"` |
 | `stop_reason: "max_tokens"` | `finish_reason: "length"` |
+| `signature_delta` SSE event | (synthesized after thinking block ends) |
+| `POST /v1/messages/count_tokens` | `POST /v1/tokenize` (vLLM convention) |
 | `GET /v1/models` (Anthropic format) | `GET /v1/models` (OpenAI format) |
 
 ## License

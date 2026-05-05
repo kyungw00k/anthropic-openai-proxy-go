@@ -1,14 +1,104 @@
 package proxy
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
 // ModelMapper is a function that maps a model name to another.
 // If no mapping is needed, it should return the original name.
 type ModelMapper func(model string) string
+
+// claudeCodeBillingHeaderPrefix is the prefix Claude Code prepends to its
+// system prompt; it contains a per-request hash that defeats prefix caching,
+// so we strip it (matching vLLM's behavior).
+const claudeCodeBillingHeaderPrefix = "x-anthropic-billing-header"
+
+// newSignature returns a 32-char hex signature for thinking blocks. Anthropic
+// SDK clients use this opaque value when echoing thinking blocks back to the
+// API; we generate a unique one for every block.
+func newSignature() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("sig_%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// imageSourceToURL converts an Anthropic image source to an OpenAI-compatible
+// `image_url` URL. Both base64 and url source types are supported.
+func imageSourceToURL(src *ImageSource) string {
+	if src == nil {
+		return ""
+	}
+	if src.Type == "url" {
+		return src.URL
+	}
+	mediaType := src.MediaType
+	if mediaType == "" {
+		mediaType = "image/jpeg"
+	}
+	return fmt.Sprintf("data:%s;base64,%s", mediaType, src.Data)
+}
+
+// extractSystemText flattens an Anthropic `system` field (string or list of
+// content blocks) into plain text, stripping Claude Code's billing header.
+func extractSystemText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s
+	}
+	var blocks []ContentBlock
+	if err := json.Unmarshal(raw, &blocks); err != nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, block := range blocks {
+		if block.Type != "text" || block.Text == "" {
+			continue
+		}
+		if strings.HasPrefix(block.Text, claudeCodeBillingHeaderPrefix) {
+			continue
+		}
+		b.WriteString(block.Text)
+	}
+	return b.String()
+}
+
+// translateToolChoice maps Anthropic tool_choice to the OpenAI shape.
+// Returns nil when no choice is set (caller may default to "auto" if tools exist).
+func translateToolChoice(c *AnthropicToolChoice) interface{} {
+	if c == nil {
+		return nil
+	}
+	switch c.Type {
+	case "auto":
+		return "auto"
+	case "any":
+		return "required"
+	case "none":
+		return "none"
+	case "tool":
+		return OAINamedToolChoice{
+			Type:     "function",
+			Function: OAINamedToolChoiceFunction{Name: c.Name},
+		}
+	}
+	return nil
+}
+
+// jsonString marshals s as a JSON string literal (encoded RawMessage).
+func jsonString(s string) json.RawMessage {
+	b, _ := json.Marshal(s)
+	return b
+}
 
 // TranslateRequest converts an Anthropic Messages API request to OpenAI Chat Completions format.
 // The mapModel function is used to translate model names; pass nil to use the model name as-is.
@@ -17,42 +107,21 @@ func TranslateRequest(body *AnthropicRequest, mapModel ModelMapper) (*OAIRequest
 		mapModel = func(m string) string { return m }
 	}
 
-	messages := []OAIMessage{}
+	messages := make([]OAIMessage, 0, len(body.Messages)+1)
 
-	// Handle system message
-	if len(body.System) > 0 {
-		systemText := ""
-		var systemStr string
-		if err := json.Unmarshal(body.System, &systemStr); err == nil {
-			systemText = systemStr
-		} else {
-			var systemBlocks []ContentBlock
-			if err := json.Unmarshal(body.System, &systemBlocks); err == nil {
-				for _, block := range systemBlocks {
-					if block.Text != "" {
-						if systemText != "" {
-							systemText += "\n"
-						}
-						systemText += block.Text
-					}
-				}
-			}
-		}
-		if systemText != "" {
-			messages = append(messages, OAIMessage{
-				Role:    "system",
-				Content: json.RawMessage(fmt.Sprintf(`"%s"`, escapeJSON(systemText))),
-			})
-		}
+	if sysText := extractSystemText(body.System); sysText != "" {
+		messages = append(messages, OAIMessage{
+			Role:    "system",
+			Content: jsonString(sysText),
+		})
 	}
 
-	// Handle messages
 	for _, msg := range body.Messages {
 		if msg.Role != "user" && msg.Role != "assistant" {
 			continue
 		}
 
-		// Try parsing as string
+		// Try string content
 		var contentStr string
 		if err := json.Unmarshal(msg.Content, &contentStr); err == nil {
 			messages = append(messages, OAIMessage{
@@ -62,99 +131,12 @@ func TranslateRequest(body *AnthropicRequest, mapModel ModelMapper) (*OAIRequest
 			continue
 		}
 
-		// Parse as array of content blocks
 		var blocks []ContentBlock
 		if err := json.Unmarshal(msg.Content, &blocks); err != nil {
 			continue
 		}
 
-		var textParts []string
-		var imageParts []interface{}
-		var toolCalls []OAIToolCall
-		var toolResults []OAIMessage
-
-		for _, block := range blocks {
-			switch block.Type {
-			case "text":
-				textParts = append(textParts, block.Text)
-			case "image":
-				if block.Source != nil {
-					imageURL := fmt.Sprintf("data:%s;base64,%s", block.Source.MediaType, block.Source.Data)
-					imageParts = append(imageParts, map[string]interface{}{
-						"type":      "image_url",
-						"image_url": map[string]string{"url": imageURL},
-					})
-				}
-			case "tool_use":
-				toolCalls = append(toolCalls, OAIToolCall{
-					ID:   block.ID,
-					Type: "function",
-					Function: OAIFunction{
-						Name:      block.Name,
-						Arguments: string(block.Input),
-					},
-				})
-			case "tool_result":
-				resultContent := ""
-				var cs string
-				if err := json.Unmarshal(block.Content, &cs); err == nil {
-					resultContent = cs
-				} else {
-					var contentBlocks []ContentBlock
-					if err := json.Unmarshal(block.Content, &contentBlocks); err == nil {
-						for i, cb := range contentBlocks {
-							if i > 0 {
-								resultContent += "\n"
-							}
-							resultContent += cb.Text
-						}
-					}
-				}
-				contentJSON, _ := json.Marshal(resultContent)
-				toolResults = append(toolResults, OAIMessage{
-					Role:       "tool",
-					ToolCallID: block.ToolUseID,
-					Content:    contentJSON,
-				})
-			}
-		}
-
-		if len(toolCalls) > 0 {
-			content := json.RawMessage("null")
-			if len(textParts) > 0 {
-				combined := ""
-				for _, p := range textParts {
-					combined += p
-				}
-				contentJSON, _ := json.Marshal(combined)
-				content = contentJSON
-			}
-			messages = append(messages, OAIMessage{
-				Role:      "assistant",
-				Content:   content,
-				ToolCalls: toolCalls,
-			})
-		} else if len(toolResults) > 0 {
-			messages = append(messages, toolResults...)
-		} else if len(imageParts) > 0 || len(textParts) > 0 {
-			parts := []interface{}{}
-			for _, text := range textParts {
-				parts = append(parts, map[string]interface{}{"type": "text", "text": text})
-			}
-			parts = append(parts, imageParts...)
-
-			if len(imageParts) > 0 {
-				contentJSON, _ := json.Marshal(parts)
-				messages = append(messages, OAIMessage{Role: msg.Role, Content: contentJSON})
-			} else {
-				combined := ""
-				for _, p := range textParts {
-					combined += p
-				}
-				contentJSON, _ := json.Marshal(combined)
-				messages = append(messages, OAIMessage{Role: msg.Role, Content: contentJSON})
-			}
-		}
+		messages = appendConvertedBlocks(messages, msg.Role, blocks)
 	}
 
 	maxTokens := body.MaxTokens
@@ -163,9 +145,27 @@ func TranslateRequest(body *AnthropicRequest, mapModel ModelMapper) (*OAIRequest
 	}
 
 	req := &OAIRequest{
-		Model:     mapModel(body.Model),
-		Messages:  messages,
-		MaxTokens: maxTokens,
+		Model:               mapModel(body.Model),
+		Messages:            messages,
+		MaxTokens:           maxTokens,
+		MaxCompletionTokens: maxTokens,
+		Temperature:         body.Temperature,
+		TopP:                body.TopP,
+		TopK:                body.TopK,
+		Metadata:            body.Metadata,
+		KVTransferParams:    body.KVTransferParams,
+		ChatTemplateKwargs:  body.ChatTemplateKwargs,
+	}
+
+	if len(body.StopSequences) > 0 {
+		req.Stop = body.StopSequences
+	}
+	if body.Stream {
+		req.Stream = true
+		req.StreamOptions = &OAIStreamOptions{
+			IncludeUsage:         true,
+			ContinuousUsageStats: true,
+		}
 	}
 
 	if len(body.Tools) > 0 {
@@ -174,29 +174,216 @@ func TranslateRequest(body *AnthropicRequest, mapModel ModelMapper) (*OAIRequest
 			oaiTools[i] = OAITool{
 				Type: "function",
 				Function: OAIToolFunction{
-					Name:        tool.Name,
-					Description: tool.Description,
-					Parameters:  tool.InputSchema,
+					Name:         tool.Name,
+					Description:  tool.Description,
+					Parameters:   tool.InputSchema,
+					DeferLoading: tool.DeferLoading,
 				},
 			}
 		}
 		req.Tools = oaiTools
 	}
 
-	if body.Temperature != nil {
-		req.Temperature = body.Temperature
-	}
-	if body.TopP != nil {
-		req.TopP = body.TopP
-	}
-	if len(body.StopSequences) > 0 {
-		req.Stop = body.StopSequences
-	}
-	if body.Stream {
-		req.Stream = true
+	if tc := translateToolChoice(body.ToolChoice); tc != nil {
+		req.ToolChoice = tc
+	} else if len(req.Tools) > 0 {
+		// vLLM defaults to "auto" when tools are provided without an explicit choice.
+		req.ToolChoice = "auto"
 	}
 
 	return req, nil
+}
+
+// appendConvertedBlocks converts a multi-block Anthropic message into one or
+// more OpenAI messages and appends them to `out`.
+func appendConvertedBlocks(out []OAIMessage, role string, blocks []ContentBlock) []OAIMessage {
+	var (
+		textParts      []string
+		imageParts     []map[string]interface{}
+		toolCalls      []OAIToolCall
+		reasoningParts []string
+	)
+
+	for _, block := range blocks {
+		switch block.Type {
+		case "text":
+			if block.Text != "" {
+				textParts = append(textParts, block.Text)
+			}
+		case "image":
+			if block.Source != nil {
+				if url := imageSourceToURL(block.Source); url != "" {
+					imageParts = append(imageParts, map[string]interface{}{
+						"type":      "image_url",
+						"image_url": map[string]string{"url": url},
+					})
+				}
+			}
+		case "thinking":
+			if block.Thinking != "" {
+				reasoningParts = append(reasoningParts, block.Thinking)
+			} else if block.Text != "" {
+				// tolerate clients that mistakenly populate `text` for thinking
+				reasoningParts = append(reasoningParts, block.Text)
+			}
+		case "redacted_thinking":
+			// Safety-filtered, opaque content. Skip on the OpenAI side but
+			// accept on input so SDK echo doesn't fail validation.
+		case "tool_use":
+			toolCalls = append(toolCalls, OAIToolCall{
+				ID:   block.ID,
+				Type: "function",
+				Function: OAIFunction{
+					Name:      block.Name,
+					Arguments: string(block.Input),
+				},
+			})
+		case "tool_result":
+			out = appendToolResult(out, role, block, &textParts, &imageParts)
+		case "tool_reference":
+			// Expanded inside tool_result handling; ignore at top level.
+		}
+	}
+
+	// Assistant tool_calls: emit a single assistant message bundling reasoning + text + calls.
+	if len(toolCalls) > 0 {
+		msg := OAIMessage{Role: "assistant", ToolCalls: toolCalls}
+		if combined := strings.Join(reasoningParts, ""); combined != "" {
+			msg.Reasoning = combined
+		}
+		if len(textParts) > 0 {
+			msg.Content = jsonString(strings.Join(textParts, ""))
+		} else {
+			msg.Content = json.RawMessage("null")
+		}
+		return append(out, msg)
+	}
+
+	// User/assistant content with text and/or images.
+	if len(imageParts) > 0 || len(textParts) > 0 || len(reasoningParts) > 0 {
+		msg := OAIMessage{Role: role}
+		if combined := strings.Join(reasoningParts, ""); combined != "" {
+			msg.Reasoning = combined
+		}
+		if len(imageParts) > 0 {
+			parts := make([]interface{}, 0, len(textParts)+len(imageParts))
+			for _, t := range textParts {
+				parts = append(parts, map[string]interface{}{"type": "text", "text": t})
+			}
+			for _, ip := range imageParts {
+				parts = append(parts, ip)
+			}
+			b, _ := json.Marshal(parts)
+			msg.Content = b
+		} else if len(textParts) > 0 {
+			msg.Content = jsonString(strings.Join(textParts, ""))
+		}
+		// Skip empty user messages with no content (matches vLLM behavior).
+		if msg.Role == "user" && len(msg.Content) == 0 && msg.Reasoning == "" {
+			return out
+		}
+		return append(out, msg)
+	}
+
+	return out
+}
+
+// appendToolResult converts a tool_result block. For user role this emits a
+// `tool` role message (and optionally a follow-up user message carrying any
+// images inside the tool result). For assistant role we cannot emit a `tool`
+// role message, so the result is inlined as text.
+func appendToolResult(
+	out []OAIMessage,
+	role string,
+	block ContentBlock,
+	textParts *[]string,
+	imageParts *[]map[string]interface{},
+) []OAIMessage {
+	if role != "user" {
+		// Inline as text for assistant role.
+		text := flattenToolResultText(block.Content)
+		if text != "" {
+			*textParts = append(*textParts, "Tool result: "+text)
+		}
+		return out
+	}
+
+	resultText, imgURLs := splitToolResultContent(block.Content)
+
+	out = append(out, OAIMessage{
+		Role:       "tool",
+		ToolCallID: block.ToolUseID,
+		Content:    jsonString(resultText),
+	})
+
+	if len(imgURLs) > 0 {
+		parts := make([]interface{}, 0, len(imgURLs))
+		for _, url := range imgURLs {
+			parts = append(parts, map[string]interface{}{
+				"type":      "image_url",
+				"image_url": map[string]string{"url": url},
+			})
+		}
+		b, _ := json.Marshal(parts)
+		out = append(out, OAIMessage{Role: "user", Content: b})
+	}
+	_ = imageParts // images at the message level are not relevant here
+	return out
+}
+
+// flattenToolResultText returns a plain-text rendering of tool_result content
+// (string or array of {type,text} blocks).
+func flattenToolResultText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s
+	}
+	var items []ContentBlock
+	if err := json.Unmarshal(raw, &items); err == nil {
+		var parts []string
+		for _, it := range items {
+			if it.Type == "text" && it.Text != "" {
+				parts = append(parts, it.Text)
+			}
+		}
+		return strings.Join(parts, "\n")
+	}
+	return ""
+}
+
+// splitToolResultContent extracts text and image URLs from tool_result content.
+func splitToolResultContent(raw json.RawMessage) (string, []string) {
+	if len(raw) == 0 {
+		return "", nil
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s, nil
+	}
+	var items []ContentBlock
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return "", nil
+	}
+	var (
+		textParts []string
+		imgURLs   []string
+	)
+	for _, it := range items {
+		switch it.Type {
+		case "text":
+			if it.Text != "" {
+				textParts = append(textParts, it.Text)
+			}
+		case "image":
+			if url := imageSourceToURL(it.Source); url != "" {
+				imgURLs = append(imgURLs, url)
+			}
+		}
+	}
+	return strings.Join(textParts, "\n"), imgURLs
 }
 
 // TranslateResponse converts an OpenAI Chat Completions response to Anthropic format.
@@ -214,9 +401,12 @@ func TranslateResponse(oaiResp *OAIResponse, requestModel string) *AnthropicResp
 	content := []ContentBlock{}
 	hasToolCalls := len(msg.ToolCalls) > 0
 
-	// Map reasoning_content → thinking block
-	if msg.ReasoningContent != "" {
-		content = append(content, ContentBlock{Type: "thinking", Text: msg.ReasoningContent})
+	if reasoning := msg.GetReasoning(); reasoning != "" {
+		content = append(content, ContentBlock{
+			Type:      "thinking",
+			Thinking:  reasoning,
+			Signature: newSignature(),
+		})
 	}
 
 	if len(msg.Content) > 0 && !hasToolCalls {
@@ -268,6 +458,7 @@ func TranslateResponse(oaiResp *OAIResponse, requestModel string) *AnthropicResp
 	return &AnthropicResponse{
 		ID: id, Type: "message", Role: "assistant",
 		Content: content, Model: requestModel, StopReason: stopReason, Usage: usage,
+		KVTransferParams: oaiResp.KVTransferParams,
 	}
 }
 
@@ -298,17 +489,30 @@ func TranslateModelList(oaiList *OAIModelList) *AnthropicModelList {
 	return resp
 }
 
+// TranslateCountTokensRequest converts an Anthropic count_tokens request to
+// the equivalent OpenAI Chat Completions shape (without max_tokens etc.) so it
+// can be sent to an upstream tokenization endpoint.
+func TranslateCountTokensRequest(body *AnthropicCountTokensRequest, mapModel ModelMapper) *OAIRequest {
+	full := &AnthropicRequest{
+		Model:              body.Model,
+		System:             body.System,
+		Messages:           body.Messages,
+		Tools:              body.Tools,
+		ToolChoice:         body.ToolChoice,
+		ChatTemplateKwargs: body.ChatTemplateKwargs,
+	}
+	req, _ := TranslateRequest(full, mapModel)
+	// count_tokens is non-generative; clear tokens/streaming fields.
+	req.MaxTokens = 0
+	req.MaxCompletionTokens = 0
+	req.Stream = false
+	req.StreamOptions = nil
+	return req
+}
+
 func getOrDefault(val, def string) string {
 	if val == "" {
 		return def
 	}
 	return val
-}
-
-func escapeJSON(s string) string {
-	b, _ := json.Marshal(s)
-	if len(b) >= 2 {
-		return string(b[1 : len(b)-1])
-	}
-	return string(b)
 }

@@ -101,6 +101,7 @@ func NewPassthroughServer(anthropicBaseURL, authToken string, opts ...Option) *S
 //   - GET  /health      — health check
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/messages/count_tokens", s.handleCountTokens)
 	mux.HandleFunc("/v1/messages", s.handleMessages)
 	mux.HandleFunc("/v1/models", s.handleModels)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -425,6 +426,158 @@ func (s *Server) handleModelsTranslate(w http.ResponseWriter, r *http.Request) {
 	anthropicResp := TranslateModelList(&oaiModels)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(anthropicResp) //nolint:errcheck
+}
+
+// handleCountTokens implements POST /v1/messages/count_tokens.
+//
+// In passthrough mode the request is forwarded unchanged. In translate mode
+// the request is converted to OpenAI format and sent to the upstream
+// `/tokenize` endpoint (vLLM convention); the response token count is
+// repackaged into Anthropic's count_tokens shape.
+func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		s.sendError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+
+	bodyBytes, err := io.ReadAll(r.Body)
+	if err != nil {
+		s.sendError(w, http.StatusBadRequest, "Failed to read request body")
+		return
+	}
+	defer r.Body.Close()
+
+	if s.mode == ModePassthrough {
+		s.passthroughTo(w, r, bodyBytes, "/v1/messages/count_tokens")
+		return
+	}
+
+	var req AnthropicCountTokensRequest
+	if err := json.Unmarshal(bodyBytes, &req); err != nil {
+		s.sendError(w, http.StatusBadRequest, "Invalid JSON")
+		return
+	}
+
+	oaiReq := TranslateCountTokensRequest(&req, s.MapModel)
+	oaiBytes, err := json.Marshal(oaiReq)
+	if err != nil {
+		s.sendError(w, http.StatusInternalServerError, "Failed to marshal request")
+		return
+	}
+
+	tokenizeURL := strings.TrimSuffix(s.gatewayURL, "/chat/completions") + "/tokenize"
+	upstreamReq, err := http.NewRequestWithContext(r.Context(), "POST", tokenizeURL, bytes.NewReader(oaiBytes))
+	if err != nil {
+		s.sendError(w, http.StatusInternalServerError, "Failed to create gateway request")
+		return
+	}
+	upstreamReq.Header.Set("Content-Type", "application/json")
+	s.applyOpenAIAuth(upstreamReq, r)
+
+	resp, err := s.client.Do(upstreamReq)
+	if err != nil {
+		log.Printf("[proxy] tokenize gateway error: %v", err)
+		s.sendError(w, http.StatusBadGateway, fmt.Sprintf("Gateway error: %v", err))
+		return
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		s.sendError(w, http.StatusBadGateway, "Failed to read gateway response")
+		return
+	}
+	if resp.StatusCode != http.StatusOK {
+		s.sendError(w, resp.StatusCode, string(respBody))
+		return
+	}
+
+	// vLLM /tokenize returns: {"count": N, "max_model_len": M, "tokens": [...]}.
+	// Some servers return {"count": N} or {"tokens": [...]}; tolerate either.
+	var tokenizeResp struct {
+		Count  int   `json:"count"`
+		Tokens []int `json:"tokens"`
+	}
+	if err := json.Unmarshal(respBody, &tokenizeResp); err != nil {
+		s.sendError(w, http.StatusBadGateway, "Failed to parse tokenize response")
+		return
+	}
+	count := tokenizeResp.Count
+	if count == 0 {
+		count = len(tokenizeResp.Tokens)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(AnthropicCountTokensResponse{ //nolint:errcheck
+		InputTokens: count,
+		ContextManagement: &AnthropicContextManagement{
+			OriginalInputTokens: count,
+		},
+	})
+}
+
+// passthroughTo forwards bodyBytes to a fixed Anthropic path on the upstream
+// (e.g., "/v1/messages/count_tokens"), preserving Anthropic auth headers.
+func (s *Server) passthroughTo(w http.ResponseWriter, r *http.Request, bodyBytes []byte, path string) {
+	baseURL := strings.TrimSuffix(s.gatewayURL, "/v1/messages")
+	upstreamURL := baseURL + path
+
+	upstreamReq, err := http.NewRequestWithContext(r.Context(), "POST", upstreamURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		s.sendError(w, http.StatusInternalServerError, "Failed to create upstream request")
+		return
+	}
+	upstreamReq.Header.Set("Content-Type", "application/json")
+	s.applyAnthropicAuth(upstreamReq, r)
+	for _, hdr := range []string{"anthropic-version", "anthropic-beta"} {
+		if v := r.Header.Get(hdr); v != "" {
+			upstreamReq.Header.Set(hdr, v)
+		}
+	}
+
+	resp, err := s.client.Do(upstreamReq)
+	if err != nil {
+		s.sendError(w, http.StatusBadGateway, fmt.Sprintf("Upstream error: %v", err))
+		return
+	}
+	defer resp.Body.Close()
+
+	for k, vals := range resp.Header {
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	io.Copy(w, resp.Body) //nolint:errcheck
+}
+
+// applyOpenAIAuth sets Bearer auth on an upstream OpenAI-style request.
+func (s *Server) applyOpenAIAuth(upstreamReq, r *http.Request) {
+	if s.gatewayKey != "" {
+		upstreamReq.Header.Set("Authorization", "Bearer "+s.gatewayKey)
+		return
+	}
+	if auth := r.Header.Get("Authorization"); auth != "" {
+		upstreamReq.Header.Set("Authorization", auth)
+		return
+	}
+	if apiKey := r.Header.Get("x-api-key"); apiKey != "" {
+		upstreamReq.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+}
+
+// applyAnthropicAuth sets x-api-key (or Authorization) on an upstream Anthropic-style request.
+func (s *Server) applyAnthropicAuth(upstreamReq, r *http.Request) {
+	if s.gatewayKey != "" {
+		upstreamReq.Header.Set("x-api-key", s.gatewayKey)
+		return
+	}
+	if apiKey := r.Header.Get("x-api-key"); apiKey != "" {
+		upstreamReq.Header.Set("x-api-key", apiKey)
+	}
+	if auth := r.Header.Get("Authorization"); auth != "" {
+		upstreamReq.Header.Set("Authorization", auth)
+	}
 }
 
 func (s *Server) sendError(w http.ResponseWriter, statusCode int, message string) {
