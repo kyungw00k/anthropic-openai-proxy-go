@@ -29,9 +29,66 @@ func newSignature() string {
 	return hex.EncodeToString(b[:])
 }
 
+// documentBlockText extracts a textual representation of a `document` content
+// block for OpenAI-compatible upstreams (which don't understand documents
+// natively). Plain-text sources are inlined; PDF sources fall back to their
+// title/context so the SDK echo round-trip preserves intent.
+func documentBlockText(block ContentBlock) string {
+	if block.Source == nil {
+		return ""
+	}
+	switch block.Source.Type {
+	case "text":
+		if s, ok := block.Source.Content.(string); ok {
+			return s
+		}
+	case "content":
+		// `content` source is an array of text blocks
+		if items, ok := block.Source.Content.([]interface{}); ok {
+			var parts []string
+			for _, it := range items {
+				if m, ok := it.(map[string]interface{}); ok {
+					if t, ok := m["text"].(string); ok {
+						parts = append(parts, t)
+					}
+				}
+			}
+			return strings.Join(parts, "\n")
+		}
+	}
+	if block.Title != "" {
+		return "[document: " + block.Title + "]"
+	}
+	return ""
+}
+
+// searchResultBlockText flattens a search_result block's content array into
+// plain text segments.
+func searchResultBlockText(block ContentBlock) []string {
+	if len(block.Content) == 0 {
+		return nil
+	}
+	var items []ContentBlock
+	if err := json.Unmarshal(block.Content, &items); err != nil {
+		return nil
+	}
+	var out []string
+	for _, it := range items {
+		if it.Type == "text" && it.Text != "" {
+			out = append(out, it.Text)
+		}
+	}
+	return out
+}
+
 // imageSourceToURL converts an Anthropic image source to an OpenAI-compatible
 // `image_url` URL. Both base64 and url source types are supported.
-func imageSourceToURL(src *ImageSource) string {
+//
+// The Anthropic spec restricts base64 media_type to image/jpeg, image/png,
+// image/gif, image/webp; if a different value is supplied we still accept
+// it but pass it through unchanged so an SDK-validating upstream surfaces
+// the proper error.
+func imageSourceToURL(src *ContentSource) string {
 	if src == nil {
 		return ""
 	}
@@ -43,6 +100,30 @@ func imageSourceToURL(src *ImageSource) string {
 		mediaType = "image/jpeg"
 	}
 	return fmt.Sprintf("data:%s;base64,%s", mediaType, src.Data)
+}
+
+// allowedImageMediaTypes lists the base64 image media types accepted per
+// the Anthropic Messages API spec.
+var allowedImageMediaTypes = map[string]bool{
+	"image/jpeg": true,
+	"image/png":  true,
+	"image/gif":  true,
+	"image/webp": true,
+}
+
+// validateImageMediaType returns an error if a base64 image source declares
+// a media_type outside the spec-allowed set.
+func validateImageMediaType(src *ContentSource) error {
+	if src == nil || src.Type != "base64" {
+		return nil
+	}
+	if src.MediaType == "" {
+		return nil // tolerate missing — imageSourceToURL defaults to image/jpeg
+	}
+	if !allowedImageMediaTypes[src.MediaType] {
+		return fmt.Errorf("unsupported image media_type %q (allowed: image/jpeg, image/png, image/gif, image/webp)", src.MediaType)
+	}
+	return nil
 }
 
 // extractSystemText flattens an Anthropic `system` field (string or list of
@@ -196,7 +277,7 @@ func TranslateRequest(body *AnthropicRequest, mapModel ModelMapper) (*OAIRequest
 		req.ParallelToolCalls = &f
 	}
 
-	if body.Thinking != nil && body.Thinking.Type == "enabled" {
+	if body.Thinking != nil && (body.Thinking.Type == "enabled" || body.Thinking.Type == "adaptive") {
 		req.ChatTemplateKwargs = mergeThinkingKwargs(req.ChatTemplateKwargs, body.Thinking)
 	}
 
@@ -236,6 +317,12 @@ func appendConvertedBlocks(out []OAIMessage, role string, blocks []ContentBlock)
 			}
 		case "image":
 			if block.Source != nil {
+				if err := validateImageMediaType(block.Source); err != nil {
+					// Skip invalid images rather than aborting the whole
+					// request — better behavior for echo round-trips where
+					// the SDK may have already validated them.
+					continue
+				}
 				if url := imageSourceToURL(block.Source); url != "" {
 					imageParts = append(imageParts, map[string]interface{}{
 						"type":      "image_url",
@@ -270,6 +357,17 @@ func appendConvertedBlocks(out []OAIMessage, role string, blocks []ContentBlock)
 			out = appendToolResult(out, role, block, &textParts, &imageParts)
 		case "tool_reference":
 			// Expanded inside tool_result handling; ignore at top level.
+		case "document":
+			// Best-effort PDF/document conversion for OpenAI-compatible upstreams
+			// (which don't natively understand Anthropic document blocks):
+			//   - PlainTextSource → inline text
+			//   - URL/Base64 PDF → mention by title; downstream cannot ingest the bytes
+			if t := documentBlockText(block); t != "" {
+				textParts = append(textParts, t)
+			}
+		case "search_result":
+			// search_result has a `content: []text` array. Flatten to plain text.
+			textParts = append(textParts, searchResultBlockText(block)...)
 		}
 	}
 
@@ -499,6 +597,11 @@ func TranslateResponse(oaiResp *OAIResponse, requestModel string) *AnthropicResp
 }
 
 // TranslateModelList converts an OpenAI model list response to Anthropic format.
+//
+// The OpenAI /v1/models response carries no capability metadata, so we
+// populate Anthropic's required `max_input_tokens`, `max_tokens`, and
+// `capabilities` with conservative defaults so SDK clients that validate
+// these fields (anthropic-sdk-go, anthropic-sdk-typescript) succeed.
 func TranslateModelList(oaiList *OAIModelList) *AnthropicModelList {
 	models := make([]AnthropicModel, len(oaiList.Data))
 	for i, m := range oaiList.Data {
@@ -507,10 +610,13 @@ func TranslateModelList(oaiList *OAIModelList) *AnthropicModelList {
 			createdAt = time.Unix(m.Created, 0).UTC().Format(time.RFC3339)
 		}
 		models[i] = AnthropicModel{
-			ID:          m.ID,
-			Type:        "model",
-			DisplayName: m.ID,
-			CreatedAt:   createdAt,
+			ID:             m.ID,
+			Type:           "model",
+			DisplayName:    m.ID,
+			CreatedAt:      createdAt,
+			MaxInputTokens: 200000,
+			MaxTokens:      8192,
+			Capabilities:   defaultModelCapabilities(),
 		}
 	}
 
@@ -523,6 +629,27 @@ func TranslateModelList(oaiList *OAIModelList) *AnthropicModelList {
 		resp.LastID = models[len(models)-1].ID
 	}
 	return resp
+}
+
+// defaultModelCapabilities returns a permissive capability set suitable for
+// most modern OpenAI-compatible chat models behind the proxy.
+func defaultModelCapabilities() *AnthropicModelCapabilities {
+	yes := &CapabilitySupport{Supported: true}
+	return &AnthropicModelCapabilities{
+		Batch:             &CapabilitySupport{Supported: false},
+		Citations:         &CapabilitySupport{Supported: false},
+		CodeExecution:     &CapabilitySupport{Supported: false},
+		ImageInput:        yes,
+		PDFInput:          &CapabilitySupport{Supported: false},
+		StructuredOutputs: yes,
+		Thinking: &ThinkingCapability{
+			Supported: true,
+			Types: &ThinkingTypes{
+				Enabled:  yes,
+				Adaptive: &CapabilitySupport{Supported: false},
+			},
+		},
+	}
 }
 
 // TranslateCountTokensRequest converts an Anthropic count_tokens request to

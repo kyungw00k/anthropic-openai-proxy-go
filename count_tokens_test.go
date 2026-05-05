@@ -52,8 +52,10 @@ func TestCountTokensTranslateMode(t *testing.T) {
 	if resp.InputTokens != 42 {
 		t.Errorf("input_tokens: got %d, want 42", resp.InputTokens)
 	}
-	if resp.ContextManagement == nil || resp.ContextManagement.OriginalInputTokens != 42 {
-		t.Errorf("context_management not populated: %+v", resp.ContextManagement)
+	// Per Anthropic spec, the response is just `{input_tokens}`. Our translate
+	// path must not emit the vLLM-specific context_management extension.
+	if resp.ContextManagement != nil {
+		t.Errorf("context_management should be omitted in translate mode: %+v", resp.ContextManagement)
 	}
 }
 

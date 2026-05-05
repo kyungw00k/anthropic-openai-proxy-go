@@ -17,19 +17,30 @@ import (
 // ── Anthropic Types ──────────────────────────────────────────────
 
 type AnthropicRequest struct {
-	Model         string                  `json:"model"`
-	System        json.RawMessage         `json:"system,omitempty"`
-	Messages      []AnthropicMessage      `json:"messages"`
-	Tools         []AnthropicTool         `json:"tools,omitempty"`
-	ToolChoice    *AnthropicToolChoice    `json:"tool_choice,omitempty"`
+	Model         string                   `json:"model"`
+	System        json.RawMessage          `json:"system,omitempty"`
+	Messages      []AnthropicMessage       `json:"messages"`
+	Tools         []AnthropicTool          `json:"tools,omitempty"`
+	ToolChoice    *AnthropicToolChoice     `json:"tool_choice,omitempty"`
 	Thinking      *AnthropicThinkingConfig `json:"thinking,omitempty"`
-	Stream        bool                    `json:"stream,omitempty"`
-	MaxTokens     int                     `json:"max_tokens,omitempty"`
-	Temperature   *float64                `json:"temperature,omitempty"`
-	TopP          *float64                `json:"top_p,omitempty"`
-	TopK          *int                    `json:"top_k,omitempty"`
-	StopSequences []string                `json:"stop_sequences,omitempty"`
-	Metadata      json.RawMessage         `json:"metadata,omitempty"`
+	Stream        bool                     `json:"stream,omitempty"`
+	MaxTokens     int                      `json:"max_tokens,omitempty"`
+	Temperature   *float64                 `json:"temperature,omitempty"`
+	TopP          *float64                 `json:"top_p,omitempty"`
+	TopK          *int                     `json:"top_k,omitempty"`
+	StopSequences []string                 `json:"stop_sequences,omitempty"`
+	Metadata      json.RawMessage          `json:"metadata,omitempty"`
+
+	// Spec extensions (preserved on echo; mostly inert when targeting an
+	// OpenAI-compatible upstream that doesn't understand them).
+	ServiceTier  string                 `json:"service_tier,omitempty"`  // "auto" | "standard_only"
+	Container    string                 `json:"container,omitempty"`
+	InferenceGeo string                 `json:"inference_geo,omitempty"`
+	OutputConfig json.RawMessage        `json:"output_config,omitempty"`
+	CacheControl *CacheControlEphemeral `json:"cache_control,omitempty"`
+	MCPServers   json.RawMessage        `json:"mcp_servers,omitempty"`
+	ContextManagement json.RawMessage   `json:"context_management,omitempty"`
+	Betas        []string               `json:"betas,omitempty"`
 
 	// vLLM-specific passthrough fields (forwarded to gateway)
 	KVTransferParams   json.RawMessage `json:"kv_transfer_params,omitempty"`
@@ -37,10 +48,14 @@ type AnthropicRequest struct {
 }
 
 // AnthropicThinkingConfig enables/disables extended thinking on the request.
-// Type is "enabled" or "disabled".
+//   - Type: "enabled" | "disabled" | "adaptive"
+//   - Display: "" (default, full thinking emitted) | "omitted" (no thinking_delta;
+//     a single signature_delta is emitted between content_block_start and
+//     content_block_stop on the thinking block)
 type AnthropicThinkingConfig struct {
 	Type         string `json:"type"`
 	BudgetTokens int    `json:"budget_tokens,omitempty"`
+	Display      string `json:"display,omitempty"`
 }
 
 type AnthropicMessage struct {
@@ -56,11 +71,11 @@ type ContentBlock struct {
 	// text
 	Text string `json:"text,omitempty"`
 
-	// text with citations (e.g. web_search_result_location)
+	// text with citations (any of the 5 citation location types)
 	Citations []Citation `json:"citations,omitempty"`
 
 	// image
-	Source *ImageSource `json:"source,omitempty"`
+	Source *ContentSource `json:"source,omitempty"`
 
 	// tool_use / server_tool_use
 	ID    string          `json:"id,omitempty"`
@@ -81,6 +96,62 @@ type ContentBlock struct {
 
 	// tool_reference
 	ToolName string `json:"tool_name,omitempty"`
+
+	// document
+	Title   string `json:"title,omitempty"`
+	Context string `json:"context,omitempty"`
+
+	// search_result
+	SearchSource string `json:"-"` // alias for `source` when type=search_result
+	// `source` is reused via ContentSource for both image and search_result/document
+
+	// prompt-caching breakpoint
+	CacheControl *CacheControlEphemeral `json:"cache_control,omitempty"`
+}
+
+// ImageSource is kept as an alias of ContentSource for backwards compatibility
+// with code constructing image blocks; new code should use ContentSource.
+type ImageSource = ContentSource
+
+// ContentSource is the polymorphic source field on image, document, and
+// search_result blocks. Different fields are used depending on Type.
+//
+// Note: search_result blocks use a bare string for `source` rather than an
+// object; UnmarshalJSON below transparently accepts that form by stashing
+// the string in the URL field with Type="_string".
+type ContentSource struct {
+	Type      string `json:"type"`
+	MediaType string `json:"media_type,omitempty"` // image, document
+	Data      string `json:"data,omitempty"`       // base64 source
+	URL       string `json:"url,omitempty"`        // url source
+	Content   any    `json:"content,omitempty"`    // text/content_block source
+	Title     string `json:"title,omitempty"`      // search_result
+}
+
+// UnmarshalJSON accepts either a JSON object (typed source) or a bare JSON
+// string (which is how `search_result.source` is serialized).
+func (c *ContentSource) UnmarshalJSON(data []byte) error {
+	if len(data) > 0 && data[0] == '"' {
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		c.Type = "_string"
+		c.URL = s
+		return nil
+	}
+	type alias ContentSource
+	return json.Unmarshal(data, (*alias)(c))
+}
+
+// MarshalJSON emits the original bare-string form for sources that were
+// parsed from a JSON string (Type="_string").
+func (c ContentSource) MarshalJSON() ([]byte, error) {
+	if c.Type == "_string" {
+		return json.Marshal(c.URL)
+	}
+	type alias ContentSource
+	return json.Marshal(alias(c))
 }
 
 // MarshalJSON serializes a ContentBlock and ensures the SDK-required fields
@@ -113,30 +184,79 @@ func (cb ContentBlock) MarshalJSON() ([]byte, error) {
 	return raw, nil
 }
 
-// Citation represents a citation attached to a text block (e.g. results from
-// the web_search built-in tool).
+// Citation is the union of all five Anthropic citation location types:
+// char_location, page_location, content_block_location,
+// web_search_result_location, and search_result_location. Only the fields
+// relevant to the `Type` are populated.
 type Citation struct {
-	Type           string `json:"type"`
+	Type      string `json:"type"`
+	CitedText string `json:"cited_text,omitempty"`
+
+	// char_location, page_location, content_block_location
+	DocumentIndex int    `json:"document_index,omitempty"`
+	DocumentTitle string `json:"document_title,omitempty"`
+
+	// char_location
+	StartCharIndex int `json:"start_char_index,omitempty"`
+	EndCharIndex   int `json:"end_char_index,omitempty"`
+
+	// page_location
+	StartPageNumber int `json:"start_page_number,omitempty"`
+	EndPageNumber   int `json:"end_page_number,omitempty"`
+
+	// content_block_location, search_result_location
+	StartBlockIndex int `json:"start_block_index,omitempty"`
+	EndBlockIndex   int `json:"end_block_index,omitempty"`
+
+	// web_search_result_location
 	URL            string `json:"url,omitempty"`
 	Title          string `json:"title,omitempty"`
 	EncryptedIndex string `json:"encrypted_index,omitempty"`
-	CitedText      string `json:"cited_text,omitempty"`
-}
 
-// ImageSource represents an Anthropic image source. Either base64 (with
-// MediaType+Data) or URL (with URL) form is used.
-type ImageSource struct {
-	Type      string `json:"type"`
-	MediaType string `json:"media_type,omitempty"`
-	Data      string `json:"data,omitempty"`
-	URL       string `json:"url,omitempty"`
+	// search_result_location
+	Source            string `json:"source,omitempty"`
+	SearchResultIndex int    `json:"search_result_index,omitempty"`
 }
 
 type AnthropicTool struct {
-	Name         string          `json:"name"`
-	Description  string          `json:"description,omitempty"`
-	InputSchema  json.RawMessage `json:"input_schema,omitempty"`
-	DeferLoading *bool           `json:"defer_loading,omitempty"`
+	// Type is "custom" (default) or one of the server-tool variants such as
+	// "bash_20250124", "code_execution_20250522", "web_search_20250305",
+	// "web_fetch_20250910", "text_editor_20250728", "memory_20250818",
+	// "tool_search_tool_bm25", etc. We preserve the field for echo
+	// round-tripping; OpenAI-compatible upstreams only understand custom tools.
+	Type         string                  `json:"type,omitempty"`
+	Name         string                  `json:"name"`
+	Description  string                  `json:"description,omitempty"`
+	InputSchema  json.RawMessage         `json:"input_schema,omitempty"`
+	DeferLoading *bool                   `json:"defer_loading,omitempty"`
+	Strict       *bool                   `json:"strict,omitempty"`
+	CacheControl *CacheControlEphemeral  `json:"cache_control,omitempty"`
+
+	// Server-tool extra fields (preserved on round-trip even if upstream
+	// can't act on them).
+	AllowedDomains    []string         `json:"allowed_domains,omitempty"`
+	BlockedDomains    []string         `json:"blocked_domains,omitempty"`
+	MaxUses           int              `json:"max_uses,omitempty"`
+	MaxContentTokens  int              `json:"max_content_tokens,omitempty"`
+	UserLocation      json.RawMessage  `json:"user_location,omitempty"`
+	MaxCharacters     int              `json:"max_characters,omitempty"`
+	UseCache          *bool            `json:"use_cache,omitempty"`
+	Citations         *CitationsConfig `json:"citations,omitempty"`
+	AllowedCallers    []string         `json:"allowed_callers,omitempty"`
+}
+
+// CacheControlEphemeral represents `cache_control: {type:"ephemeral", ttl:"5m"|"1h"}`
+// used for prompt caching breakpoints on text/image/document/tool_use/
+// tool_result blocks, system blocks, and tool definitions.
+type CacheControlEphemeral struct {
+	Type string `json:"type"`          // "ephemeral"
+	TTL  string `json:"ttl,omitempty"` // "5m" | "1h"
+}
+
+// CitationsConfig enables/disables citation generation on a content source
+// (e.g. documents, web_fetch results).
+type CitationsConfig struct {
+	Enabled bool `json:"enabled"`
 }
 
 // AnthropicToolChoice represents the tool_choice request field.
@@ -157,8 +277,17 @@ type AnthropicResponse struct {
 	StopSequence *string        `json:"stop_sequence"`
 	Usage        AnthropicUsage `json:"usage"`
 
+	// Spec extensions (echo-only when fronting an OpenAI-compatible upstream).
+	ServiceTier string                 `json:"service_tier,omitempty"`
+	Container   *AnthropicContainerRef `json:"container,omitempty"`
+
 	// vLLM-specific passthrough
 	KVTransferParams json.RawMessage `json:"kv_transfer_params,omitempty"`
+}
+
+// AnthropicContainerRef identifies the container associated with a response.
+type AnthropicContainerRef struct {
+	ID string `json:"id"`
 }
 
 type AnthropicUsage struct {
@@ -376,6 +505,9 @@ type DeltaBlock struct {
 
 	// input_json_delta
 	PartialJSON string `json:"partial_json,omitempty"`
+
+	// citations_delta — emitted when a citation is appended to a text block
+	Citation *Citation `json:"citation,omitempty"`
 }
 
 type ContentBlockStopEvent struct {
@@ -427,10 +559,44 @@ type AnthropicModelList struct {
 
 // AnthropicModel represents a single model entry in Anthropic format.
 type AnthropicModel struct {
-	ID          string `json:"id"`
-	Type        string `json:"type"`
-	DisplayName string `json:"display_name"`
-	CreatedAt   string `json:"created_at,omitempty"`
+	ID              string                    `json:"id"`
+	Type            string                    `json:"type"`
+	DisplayName     string                    `json:"display_name"`
+	CreatedAt       string                    `json:"created_at,omitempty"`
+	MaxInputTokens  int                       `json:"max_input_tokens,omitempty"`
+	MaxTokens       int                       `json:"max_tokens,omitempty"`
+	Capabilities    *AnthropicModelCapabilities `json:"capabilities,omitempty"`
+}
+
+// AnthropicModelCapabilities reports per-model feature support to clients.
+// We populate this conservatively for translated upstream models since
+// OpenAI-compatible /v1/models doesn't expose capability metadata.
+type AnthropicModelCapabilities struct {
+	Batch              *CapabilitySupport `json:"batch,omitempty"`
+	Citations          *CapabilitySupport `json:"citations,omitempty"`
+	CodeExecution      *CapabilitySupport `json:"code_execution,omitempty"`
+	ImageInput         *CapabilitySupport `json:"image_input,omitempty"`
+	PDFInput           *CapabilitySupport `json:"pdf_input,omitempty"`
+	StructuredOutputs  *CapabilitySupport `json:"structured_outputs,omitempty"`
+	Thinking           *ThinkingCapability `json:"thinking,omitempty"`
+}
+
+// CapabilitySupport is a `{"supported": bool}` flag used throughout the
+// model capability schema.
+type CapabilitySupport struct {
+	Supported bool `json:"supported"`
+}
+
+// ThinkingCapability mirrors the spec's ThinkingCapability with nested type
+// support flags.
+type ThinkingCapability struct {
+	Supported bool          `json:"supported"`
+	Types     *ThinkingTypes `json:"types,omitempty"`
+}
+
+type ThinkingTypes struct {
+	Adaptive *CapabilitySupport `json:"adaptive,omitempty"`
+	Enabled  *CapabilitySupport `json:"enabled,omitempty"`
 }
 
 // OAIModelList is the response format for GET /v1/models (OpenAI format).
@@ -461,19 +627,25 @@ type ErrorDetails struct {
 }
 
 // errorTypeForStatus returns the Anthropic error.type string corresponding to
-// an HTTP status code, per https://docs.anthropic.com/en/api/errors.
+// an HTTP status code, per https://docs.claude.com/en/api/errors.
 func errorTypeForStatus(code int) string {
 	switch code {
 	case http.StatusBadRequest:
 		return "invalid_request_error"
 	case http.StatusUnauthorized:
 		return "authentication_error"
+	case http.StatusPaymentRequired:
+		return "billing_error"
 	case http.StatusForbidden:
 		return "permission_error"
 	case http.StatusNotFound:
 		return "not_found_error"
+	case http.StatusRequestEntityTooLarge:
+		return "request_too_large"
 	case http.StatusTooManyRequests:
 		return "rate_limit_error"
+	case http.StatusGatewayTimeout:
+		return "timeout_error"
 	case http.StatusServiceUnavailable, 529:
 		return "overloaded_error"
 	default:

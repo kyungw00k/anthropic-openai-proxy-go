@@ -9,15 +9,19 @@ Use this with [anthropic-sdk-go](https://github.com/anthropics/anthropic-sdk-go)
 - **Translate mode** — Converts Anthropic Messages API ↔ OpenAI Chat Completions format
 - **Passthrough mode** — Forwards Anthropic requests unchanged to an upstream endpoint
 - **Streaming support** — Full SSE streaming with `signature_delta` for thinking blocks
-- **Spec-correct errors** — HTTP-status-driven `error.type` mapping (`invalid_request_error`, `authentication_error`, `rate_limit_error`, `overloaded_error`, …) with `request_id`
-- **SDK-safe content blocks** — empty `text:""` and `thinking:""` preserved on `content_block_start` for streaming accumulation
-- **Thinking/Reasoning** — `reasoning_content`/`reasoning` ↔ `thinking` (with signature); request-side `thinking` config merges into `chat_template_kwargs`
-- **Tool use** — `tool_use`, `tool_result`, `tool_choice` (auto/any/tool/none + `disable_parallel_tool_use`)
-- **Image support** — both base64 and URL image sources
-- **Echo round-trips** — accepts `redacted_thinking`, `server_tool_use`, `web_search_tool_result`, and citations on input
-- **Sampling parameters** — `top_k`, `top_p`, `temperature`, `stop_sequences`, `metadata`, `stop_sequence` (with vLLM matched-stop)
-- **Token counting** — `POST /v1/messages/count_tokens` (forwards to upstream `/tokenize` in translate mode)
-- **Model listing** — `GET /v1/models` with format translation
+- **Spec-correct errors** — HTTP-status-driven `error.type` mapping (`invalid_request_error`, `authentication_error`, `billing_error`, `permission_error`, `not_found_error`, `request_too_large`, `rate_limit_error`, `timeout_error`, `overloaded_error`, `api_error`) with `request_id`
+- **SDK-safe content blocks** — empty `text:""` / `thinking:""` preserved on `content_block_start`
+- **Thinking/Reasoning** — `reasoning_content`/`reasoning` ↔ `thinking` (with signature); `thinking.type` `enabled`/`adaptive` merges into `chat_template_kwargs`; `thinking.display: "omitted"` preserved
+- **Tool use** — `tool_use`, `tool_result`, `tool_choice` (auto/any/tool/none + `disable_parallel_tool_use`); `Tool.type` (custom/bash/code_execution/web_search/web_fetch/text_editor/memory/tool_search) preserved with all server-tool fields (`max_uses`, `allowed_domains`, `max_content_tokens`, …)
+- **Prompt caching** — `cache_control: {type:"ephemeral", ttl:"5m"\|"1h"}` accepted on text/image/document/tool_use/tool_result/system blocks and tool definitions
+- **Image support** — both base64 (with media_type validation) and URL image sources
+- **Document blocks** — PDF/text/content sources accepted; plain-text inlined for OpenAI upstreams
+- **Search result blocks** — `search_result` content flattened to text
+- **Echo round-trips** — `redacted_thinking`, `server_tool_use`, `web_search_tool_result`, all 5 citation location types (`char_location`, `page_location`, `content_block_location`, `web_search_result_location`, `search_result_location`), `citations_delta`
+- **Spec-compliant model list** — `GET /v1/models` returns `id`, `display_name`, `created_at`, `max_input_tokens`, `max_tokens`, and full `capabilities` object
+- **Sampling parameters** — `top_k`, `top_p`, `temperature`, `stop_sequences`, `metadata`, vLLM matched-stop → `stop_sequence`
+- **Request extensions preserved** — `service_tier`, `container`, `inference_geo`, `output_config`, `mcp_servers`, `context_management`, `betas`
+- **Token counting** — `POST /v1/messages/count_tokens` (spec-compliant `{input_tokens}` response in translate mode; forwards to upstream `/tokenize`)
 - **Model mapping** — configurable model name translation
 - **vLLM extensions** — `kv_transfer_params`, `chat_template_kwargs`, `defer_loading` forwarded transparently
 - **Mid-stream errors** — fatal upstream errors emit `event: error` instead of silently dropping

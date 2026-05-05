@@ -526,11 +526,11 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json")
+	// Per spec the response is just `{"input_tokens": N}`. The optional
+	// `context_management` field is a vLLM-specific extension and would
+	// fail SDK validators; we omit it on the translate path.
 	json.NewEncoder(w).Encode(AnthropicCountTokensResponse{ //nolint:errcheck
 		InputTokens: count,
-		ContextManagement: &AnthropicContextManagement{
-			OriginalInputTokens: count,
-		},
 	})
 }
 
