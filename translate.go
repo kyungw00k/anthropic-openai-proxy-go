@@ -166,7 +166,17 @@ func translateToolChoice(c *AnthropicToolChoice) interface{} {
 		return "required"
 	case "none":
 		return "none"
-	case "tool":
+	case "tool", "function":
+		// "function" is not a valid Anthropic value, but some SDK clients
+		// configured for OpenAI semantics send it. Treat it as an alias
+		// for "tool" so a forced named tool call still works.
+		return OAINamedToolChoice{
+			Type:     "function",
+			Function: OAINamedToolChoiceFunction{Name: c.Name},
+		}
+	}
+	// Unknown type with a Name set: best-effort treat as a named tool choice.
+	if c.Name != "" {
 		return OAINamedToolChoice{
 			Type:     "function",
 			Function: OAINamedToolChoiceFunction{Name: c.Name},

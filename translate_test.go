@@ -63,6 +63,58 @@ func TestTranslateRequestToolChoiceNamed(t *testing.T) {
 	}
 }
 
+// TestTranslateRequestToolChoiceFunctionAlias verifies that the OpenAI-style
+// `{type:"function", name:"x"}` shape (sometimes sent by misconfigured SDK
+// clients) is treated as an alias for `{type:"tool", name:"x"}` rather than
+// being silently dropped.
+func TestTranslateRequestToolChoiceFunctionAlias(t *testing.T) {
+	req := &AnthropicRequest{
+		Model:     "m",
+		MaxTokens: 10,
+		Messages:  []AnthropicMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
+		ToolChoice: &AnthropicToolChoice{
+			Type: "function",
+			Name: "calc",
+		},
+		Tools: []AnthropicTool{{Name: "calc", InputSchema: json.RawMessage(`{}`)}},
+	}
+	out, err := TranslateRequest(req, nil)
+	if err != nil {
+		t.Fatalf("translate: %v", err)
+	}
+	named, ok := out.ToolChoice.(OAINamedToolChoice)
+	if !ok {
+		t.Fatalf("expected named tool choice for function alias, got %T", out.ToolChoice)
+	}
+	if named.Function.Name != "calc" {
+		t.Errorf("named choice: got %+v", named)
+	}
+}
+
+// TestTranslateRequestToolChoiceUnknownTypeWithName verifies that an unknown
+// type field that nevertheless carries a name is best-effort routed to a
+// named tool choice rather than silently falling back to "auto".
+func TestTranslateRequestToolChoiceUnknownTypeWithName(t *testing.T) {
+	req := &AnthropicRequest{
+		Model:     "m",
+		MaxTokens: 10,
+		Messages:  []AnthropicMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
+		ToolChoice: &AnthropicToolChoice{
+			Type: "specific",
+			Name: "calc",
+		},
+		Tools: []AnthropicTool{{Name: "calc", InputSchema: json.RawMessage(`{}`)}},
+	}
+	out, _ := TranslateRequest(req, nil)
+	named, ok := out.ToolChoice.(OAINamedToolChoice)
+	if !ok {
+		t.Fatalf("expected named tool choice for unknown-type-with-name, got %T", out.ToolChoice)
+	}
+	if named.Function.Name != "calc" {
+		t.Errorf("named choice: got %+v", named)
+	}
+}
+
 func TestTranslateRequestToolsDefaultChoice(t *testing.T) {
 	req := &AnthropicRequest{
 		Model:     "m",
