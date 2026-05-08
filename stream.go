@@ -14,6 +14,7 @@ type StreamState struct {
 	ToolBlockStarted     bool
 	OutputTokens         int
 	InputTokens          int
+	CachedTokens         int
 	StopReason           string
 	StopSequence         string
 	TextBuffer           string
@@ -26,6 +27,16 @@ type StreamState struct {
 	ToolArgsAppend       map[int]string
 	CurrentToolID        string
 	CurrentToolIdx       int
+	// Model is the model name reported by upstream chunks. Captured on the
+	// first chunk that has it; falls back to the request model if upstream
+	// never reports one. We use pattern (b): message_start is emitted with
+	// requestModel (preserving current emission timing/latency); state.Model
+	// is then maintained for any later events that may carry model info.
+	Model string
+	// closingEmitted is set after Flush() emits the closing events
+	// (message_delta + message_stop). It guarantees idempotency so that
+	// both the [DONE] path and an EOF/abort path converge on a single emit.
+	closingEmitted bool
 }
 
 // NewStreamState creates a new StreamState.
@@ -125,6 +136,69 @@ func closeToolBlock(state *StreamState) string {
 	return out
 }
 
+// Flush emits the closing event sequence (any open content_block_stop, then
+// message_delta, then message_stop) and is IDEMPOTENT — calling it more than
+// once returns an empty slice. Both the normal [DONE] path and the
+// EOF/abort path go through this single helper so the close sequence is
+// emitted in exactly one place.
+func (s *StreamState) Flush() []byte {
+	if s.closingEmitted {
+		return nil
+	}
+	s.closingEmitted = true
+
+	out := ""
+	out += closeToolBlock(s)
+	out += closeThinkingBlock(s)
+
+	if !s.HasToolCalls {
+		if s.TextBlockStarted {
+			out += closeTextBlock(s)
+		} else if strings.TrimSpace(s.TextBuffer) != "" {
+			// Edge case: buffered text never opened a block — open and close now.
+			out += SSE("content_block_start", ContentBlockStartEvent{
+				Type: "content_block_start", Index: s.BlockIndex,
+				ContentBlock: ContentBlock{Type: "text", Text: ""},
+			})
+			out += SSE("content_block_delta", ContentBlockDeltaEvent{
+				Type:  "content_block_delta",
+				Index: s.BlockIndex,
+				Delta: DeltaBlock{Type: "text_delta", Text: s.TextBuffer},
+			})
+			out += SSE("content_block_stop", ContentBlockStopEvent{
+				Type: "content_block_stop", Index: s.BlockIndex,
+			})
+			s.BlockIndex++
+		}
+	}
+
+	var stopSeqPtr *string
+	if s.StopSequence != "" {
+		v := s.StopSequence
+		stopSeqPtr = &v
+	}
+
+	usage := MessageDeltaUsage{
+		InputTokens:  s.InputTokens,
+		OutputTokens: s.OutputTokens,
+	}
+	if s.CachedTokens > 0 {
+		ct := s.CachedTokens
+		usage.CacheReadInputTokens = &ct
+	}
+
+	out += SSE("message_delta", MessageDeltaEvent{
+		Type: "message_delta",
+		Delta: MessageDelta{
+			StopReason:   s.StopReason,
+			StopSequence: stopSeqPtr,
+		},
+		Usage: usage,
+	})
+	out += SSE("message_stop", MessageStopEvent{Type: "message_stop"})
+	return []byte(out)
+}
+
 // TranslateStreamChunk converts an OpenAI SSE chunk to Anthropic SSE format.
 func TranslateStreamChunk(line, requestModel string, state *StreamState) string {
 	if !strings.HasPrefix(line, "data: ") {
@@ -133,52 +207,10 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 
 	data := strings.TrimSpace(line[6:])
 
-	// Handle [DONE]
+	// Handle [DONE] — delegate to Flush() so the close sequence is emitted
+	// in exactly one place (idempotent across [DONE] and EOF paths).
 	if data == "[DONE]" {
-		out := ""
-		out += closeToolBlock(state)
-		out += closeThinkingBlock(state)
-
-		if !state.HasToolCalls {
-			if state.TextBlockStarted {
-				out += closeTextBlock(state)
-			} else if strings.TrimSpace(state.TextBuffer) != "" {
-				// Edge case: buffered text never opened a block — open and close now.
-				out += SSE("content_block_start", ContentBlockStartEvent{
-					Type: "content_block_start", Index: state.BlockIndex,
-					ContentBlock: ContentBlock{Type: "text", Text: ""},
-				})
-				out += SSE("content_block_delta", ContentBlockDeltaEvent{
-					Type:  "content_block_delta",
-					Index: state.BlockIndex,
-					Delta: DeltaBlock{Type: "text_delta", Text: state.TextBuffer},
-				})
-				out += SSE("content_block_stop", ContentBlockStopEvent{
-					Type: "content_block_stop", Index: state.BlockIndex,
-				})
-				state.BlockIndex++
-			}
-		}
-
-		var stopSeqPtr *string
-		if state.StopSequence != "" {
-			s := state.StopSequence
-			stopSeqPtr = &s
-		}
-
-		out += SSE("message_delta", MessageDeltaEvent{
-			Type: "message_delta",
-			Delta: MessageDelta{
-				StopReason:   state.StopReason,
-				StopSequence: stopSeqPtr,
-			},
-			Usage: MessageDeltaUsage{
-				InputTokens:  state.InputTokens,
-				OutputTokens: state.OutputTokens,
-			},
-		})
-		out += SSE("message_stop", MessageStopEvent{Type: "message_stop"})
-		return out
+		return string(state.Flush())
 	}
 
 	// Parse chunk
@@ -188,6 +220,15 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 	}
 
 	out := ""
+
+	// Capture upstream model name when present (H4). Pattern (b): we keep
+	// message_start emission on the first chunk (not deferred) so latency
+	// behaviour is unchanged. state.Model is the source of truth thereafter
+	// — it is initialized to requestModel and overwritten by any chunk that
+	// carries a non-empty Model.
+	if chunk.Model != "" {
+		state.Model = chunk.Model
+	}
 
 	// Send message_start on the first chunk.
 	if !state.Started {
@@ -205,13 +246,23 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 		}
 		if chunk.Usage != nil {
 			state.InputTokens = chunk.Usage.PromptTokens
+			if chunk.Usage.PromptTokensDetails != nil && chunk.Usage.PromptTokensDetails.CachedTokens > 0 {
+				state.CachedTokens = chunk.Usage.PromptTokensDetails.CachedTokens
+			}
+		}
+
+		// Use upstream-reported model when available, else the request model.
+		emitModel := state.Model
+		if emitModel == "" {
+			emitModel = requestModel
+			state.Model = requestModel
 		}
 
 		out += SSE("message_start", MessageStartEvent{
 			Type: "message_start",
 			Message: MessageStartEventMessage{
 				ID: msgID, Type: "message", Role: "assistant",
-				Content: []ContentBlock{}, Model: requestModel,
+				Content: []ContentBlock{}, Model: emitModel,
 				Usage: MessageStartUsage{InputTokens: state.InputTokens},
 			},
 		})
@@ -223,6 +274,9 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 			state.InputTokens = chunk.Usage.PromptTokens
 			if chunk.Usage.CompletionTokens > 0 {
 				state.OutputTokens = chunk.Usage.CompletionTokens
+			}
+			if chunk.Usage.PromptTokensDetails != nil && chunk.Usage.PromptTokensDetails.CachedTokens > 0 {
+				state.CachedTokens = chunk.Usage.PromptTokensDetails.CachedTokens
 			}
 		}
 		return out
@@ -335,6 +389,9 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 			state.StopReason = "tool_use"
 		case "length":
 			state.StopReason = "max_tokens"
+		case "content_filter":
+			// H1: OpenAI's content_filter maps to Anthropic's refusal stop reason.
+			state.StopReason = "refusal"
 		case "stop":
 			switch {
 			case state.HasToolCalls:
@@ -358,6 +415,9 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 		}
 		if chunk.Usage.CompletionTokens > 0 {
 			state.OutputTokens = chunk.Usage.CompletionTokens
+		}
+		if chunk.Usage.PromptTokensDetails != nil && chunk.Usage.PromptTokensDetails.CachedTokens > 0 {
+			state.CachedTokens = chunk.Usage.PromptTokensDetails.CachedTokens
 		}
 	}
 

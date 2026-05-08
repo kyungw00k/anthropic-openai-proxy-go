@@ -344,6 +344,20 @@ func (s *Server) handleStreaming(w http.ResponseWriter, resp *http.Response, req
 			}
 		}
 	}
+
+	// H5: Always flush close events on loop exit. If [DONE] already arrived,
+	// this is a no-op (Flush is idempotent). If upstream closed without
+	// sending [DONE] (vLLM abort, Ollama disconnect, network reset), this
+	// guarantees the SDK client still sees a complete event sequence
+	// (message_delta + message_stop). We only Flush when we managed to emit
+	// at least one chunk (state.Started), to avoid synthesizing a bogus
+	// close for a stream that never produced a message_start.
+	if state.Started {
+		if tail := state.Flush(); len(tail) > 0 {
+			w.Write(tail) //nolint:errcheck
+			flush()
+		}
+	}
 }
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {

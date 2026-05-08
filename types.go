@@ -403,6 +403,7 @@ type OAIToolFunction struct {
 type OAIResponse struct {
 	ID      string      `json:"id"`
 	Object  string      `json:"object"`
+	Model   string      `json:"model,omitempty"`
 	Choices []OAIChoice `json:"choices"`
 	Usage   *OAIUsage   `json:"usage,omitempty"`
 
@@ -419,13 +420,22 @@ type OAIChoice struct {
 }
 
 type OAIUsage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
+	PromptTokens        int                     `json:"prompt_tokens"`
+	CompletionTokens    int                     `json:"completion_tokens"`
+	PromptTokensDetails *OAIPromptTokensDetails `json:"prompt_tokens_details,omitempty"`
+}
+
+// OAIPromptTokensDetails captures cache-token breakdown that OpenAI/vLLM expose
+// under usage.prompt_tokens_details. We map cached_tokens to Anthropic's
+// cache_read_input_tokens.
+type OAIPromptTokensDetails struct {
+	CachedTokens int `json:"cached_tokens,omitempty"`
 }
 
 type OAIStreamChunk struct {
 	ID      string            `json:"id"`
 	Object  string            `json:"object"`
+	Model   string            `json:"model,omitempty"`
 	Choices []OAIStreamChoice `json:"choices"`
 	Usage   *OAIUsage         `json:"usage,omitempty"`
 }
@@ -527,8 +537,9 @@ type MessageDelta struct {
 }
 
 type MessageDeltaUsage struct {
-	InputTokens  int `json:"input_tokens,omitempty"`
-	OutputTokens int `json:"output_tokens"`
+	InputTokens          int  `json:"input_tokens,omitempty"`
+	OutputTokens         int  `json:"output_tokens"`
+	CacheReadInputTokens *int `json:"cache_read_input_tokens,omitempty"`
 }
 
 type MessageStopEvent struct {

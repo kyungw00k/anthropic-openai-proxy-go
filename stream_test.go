@@ -95,6 +95,109 @@ func TestStreamToolCallEmitsBlocks(t *testing.T) {
 	}
 }
 
+// H1: content_filter finish_reason maps to refusal stop_reason.
+func TestStreamContentFilterMapsToRefusal(t *testing.T) {
+	out := feed(t, "claude", []string{
+		`data: {"id":"c1","choices":[{"index":0,"delta":{"content":"unsafe"},"finish_reason":""}]}`,
+		`data: {"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}`,
+		`data: [DONE]`,
+	})
+	if !strings.Contains(out, `"stop_reason":"refusal"`) {
+		t.Errorf("expected stop_reason=refusal in:\n%s", out)
+	}
+}
+
+// H4: chunk.Model is captured into state.Model and used in message_start.
+func TestStreamChunkModelPropagatedToMessageStart(t *testing.T) {
+	out := feed(t, "claude-request-name", []string{
+		`data: {"id":"c1","model":"served-x","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":""}]}`,
+		`data: {"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		`data: [DONE]`,
+	})
+	if !strings.Contains(out, `"model":"served-x"`) {
+		t.Errorf("expected message_start.model=served-x in:\n%s", out)
+	}
+	if strings.Contains(out, `"model":"claude-request-name"`) {
+		t.Errorf("upstream model should override request model when present:\n%s", out)
+	}
+}
+
+// H4 fallback: when no chunk reports a model, the request model is used.
+func TestStreamMessageStartFallsBackToRequestModel(t *testing.T) {
+	out := feed(t, "claude-fallback", []string{
+		`data: {"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":""}]}`,
+		`data: {"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		`data: [DONE]`,
+	})
+	if !strings.Contains(out, `"model":"claude-fallback"`) {
+		t.Errorf("expected fallback to request model in:\n%s", out)
+	}
+}
+
+// L1: usage.prompt_tokens_details.cached_tokens propagates as cache_read_input_tokens.
+func TestStreamCachedTokensInClosingDelta(t *testing.T) {
+	out := feed(t, "claude", []string{
+		`data: {"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":""}]}`,
+		`data: {"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		`data: {"id":"c1","choices":[],"usage":{"prompt_tokens":20,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":10}}}`,
+		`data: [DONE]`,
+	})
+	if !strings.Contains(out, `"cache_read_input_tokens":10`) {
+		t.Errorf("expected cache_read_input_tokens=10 in closing message_delta:\n%s", out)
+	}
+}
+
+// H5: EOF without [DONE] still produces message_delta + message_stop.
+// And calling Flush() a second time is a no-op (idempotent).
+func TestStreamFlushOnEOFIsIdempotent(t *testing.T) {
+	state := NewStreamState()
+	var sb strings.Builder
+	for _, l := range []string{
+		`data: {"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":""}]}`,
+		`data: {"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		// note: no [DONE] — simulate upstream EOF
+	} {
+		sb.WriteString(TranslateStreamChunk(l, "claude", state))
+	}
+
+	// Mid-stream output must NOT yet contain the closing events.
+	mid := sb.String()
+	if strings.Contains(mid, "event: message_delta") {
+		t.Errorf("message_delta emitted before Flush:\n%s", mid)
+	}
+
+	// Flush emits the close sequence.
+	first := state.Flush()
+	if !strings.Contains(string(first), "event: message_delta") {
+		t.Errorf("Flush did not emit message_delta:\n%s", string(first))
+	}
+	if !strings.Contains(string(first), "event: message_stop") {
+		t.Errorf("Flush did not emit message_stop:\n%s", string(first))
+	}
+
+	// Second Flush is a no-op.
+	second := state.Flush()
+	if len(second) != 0 {
+		t.Errorf("second Flush should be empty, got %d bytes: %s", len(second), string(second))
+	}
+}
+
+// H5: when [DONE] arrives normally, calling Flush() afterward is also a no-op.
+func TestStreamFlushAfterDoneIsNoOp(t *testing.T) {
+	state := NewStreamState()
+	for _, l := range []string{
+		`data: {"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":""}]}`,
+		`data: {"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		`data: [DONE]`,
+	} {
+		_ = TranslateStreamChunk(l, "claude", state)
+	}
+	tail := state.Flush()
+	if len(tail) != 0 {
+		t.Errorf("Flush after [DONE] should be empty, got: %s", string(tail))
+	}
+}
+
 func TestStreamFinalUsageOnlyChunk(t *testing.T) {
 	// Last chunk often has no choices but carries usage.
 	out := feed(t, "claude", []string{

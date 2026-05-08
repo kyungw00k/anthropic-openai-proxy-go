@@ -220,6 +220,48 @@ func TestModelMapping(t *testing.T) {
 	}
 }
 
+// ── TestTranslateStreamingEOFFlushesCloseEvents ──────────────────────────────
+//
+// H5 regression test: when the upstream OpenAI-style server closes the body
+// without sending a [DONE] sentinel (vLLM abort, network reset), the proxy
+// must still emit a complete `message_delta` + `message_stop` sequence so
+// SDK clients don't hang.
+func TestTranslateStreamingEOFFlushesCloseEvents(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		// Emit one content chunk and a finish_reason chunk, then close
+		// without sending `data: [DONE]\n\n`.
+		w.Write([]byte("data: {\"id\":\"c1\",\"model\":\"served-x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"\"}]}\n\n")) //nolint:errcheck
+		w.Write([]byte("data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"))                                       //nolint:errcheck
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+	}))
+	defer upstream.Close()
+
+	srv := NewServer(upstream.URL+"/v1/chat/completions", "")
+	rr := postMessages(t, srv.Handler(), newAnthropicBody(true), nil)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d; body: %s", rr.Code, rr.Body.String())
+	}
+	got := rr.Body.String()
+	if !strings.Contains(got, "event: message_start") {
+		t.Errorf("missing message_start in EOF stream:\n%s", got)
+	}
+	if !strings.Contains(got, "event: message_delta") {
+		t.Errorf("missing message_delta after EOF (client would hang):\n%s", got)
+	}
+	if !strings.Contains(got, "event: message_stop") {
+		t.Errorf("missing message_stop after EOF (client would hang):\n%s", got)
+	}
+	// Upstream model should propagate.
+	if !strings.Contains(got, `"model":"served-x"`) {
+		t.Errorf("upstream model not propagated to message_start:\n%s", got)
+	}
+}
+
 // ── TestHealthEndpoint ───────────────────────────────────────────────────────
 
 func TestHealthEndpoint(t *testing.T) {
