@@ -262,6 +262,74 @@ func TestTranslateStreamingEOFFlushesCloseEvents(t *testing.T) {
 	}
 }
 
+// ── TestStreamMultilineDataFieldConcatenation ────────────────────────────────
+//
+// M6 regression: SSE spec allows a single event's data to be split across
+// multiple `data:` lines, joined by "\n" before dispatch. We must
+// reassemble the JSON before parsing rather than treat each line as its
+// own event.
+func TestStreamMultilineDataFieldConcatenation(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		// One logical event whose JSON body is split across two `data:`
+		// lines. After concatenation: {"id":"c1","model":"served-x","choices":[...]}
+		w.Write([]byte("data: {\"id\":\"c1\",\"model\":\"served-x\",\n")) //nolint:errcheck
+		w.Write([]byte("data: \"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n")) //nolint:errcheck
+		// finish_reason in a single-line event
+		w.Write([]byte("data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")) //nolint:errcheck
+		w.Write([]byte("data: [DONE]\n\n")) //nolint:errcheck
+	}))
+	defer upstream.Close()
+
+	srv := NewServer(upstream.URL+"/v1/chat/completions", "")
+	rr := postMessages(t, srv.Handler(), newAnthropicBody(true), nil)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d; body: %s", rr.Code, rr.Body.String())
+	}
+	got := rr.Body.String()
+	if !strings.Contains(got, "event: message_start") {
+		t.Errorf("multi-line data: not parsed (no message_start):\n%s", got)
+	}
+	if !strings.Contains(got, `"model":"served-x"`) {
+		t.Errorf("upstream model lost from multi-line data: event:\n%s", got)
+	}
+	if !strings.Contains(got, "hello") {
+		t.Errorf("content delta lost from multi-line data: event:\n%s", got)
+	}
+	if !strings.Contains(got, "event: message_stop") {
+		t.Errorf("stream not closed cleanly:\n%s", got)
+	}
+}
+
+// ── TestStreamSSECommentLinesIgnored ─────────────────────────────────────────
+//
+// SSE keep-alive comment lines (`: ping`) must be ignored, not parsed as
+// data.
+func TestStreamSSECommentLinesIgnored(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(": keep-alive\n\n"))                                                                    //nolint:errcheck
+		w.Write([]byte("data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"}}]}\n\n")) //nolint:errcheck
+		w.Write([]byte(": another comment\n\n"))                                                               //nolint:errcheck
+		w.Write([]byte("data: [DONE]\n\n"))                                                                    //nolint:errcheck
+	}))
+	defer upstream.Close()
+
+	srv := NewServer(upstream.URL+"/v1/chat/completions", "")
+	rr := postMessages(t, srv.Handler(), newAnthropicBody(true), nil)
+
+	got := rr.Body.String()
+	if strings.Contains(got, "keep-alive") {
+		t.Errorf("SSE comment should not surface in output:\n%s", got)
+	}
+	if !strings.Contains(got, "event: message_stop") {
+		t.Errorf("stream did not complete:\n%s", got)
+	}
+}
+
 // ── TestHealthEndpoint ───────────────────────────────────────────────────────
 
 func TestHealthEndpoint(t *testing.T) {

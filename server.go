@@ -283,7 +283,6 @@ func (s *Server) handleStreaming(w http.ResponseWriter, resp *http.Response, req
 
 	state := NewStreamState()
 	reader := bufio.NewReader(resp.Body)
-	buffer := ""
 
 	flush := func() {
 		if f, ok := w.(http.Flusher); ok {
@@ -302,48 +301,66 @@ func (s *Server) handleStreaming(w http.ResponseWriter, resp *http.Response, req
 		flush()
 	}
 
+	// SSE event-block accumulator. Per the SSE spec (whatwg HTML
+	// EventSource), each event ends with a blank line and may contain
+	// multiple `data:` field lines whose values are joined with "\n".
+	// Most OpenAI-compatible backends emit one `data:` per event, but
+	// Anthropic-compatible upstreams (passthrough mode) and any
+	// spec-strict producer may split a single event across lines, so
+	// we aggregate before dispatch (M6).
+	var dataLines []string
+
+	dispatchEvent := func() {
+		if len(dataLines) == 0 {
+			return
+		}
+		payload := "data: " + strings.Join(dataLines, "\n")
+		dataLines = dataLines[:0]
+		translated := TranslateStreamChunk(payload, requestModel, state)
+		if translated != "" {
+			w.Write([]byte(translated)) //nolint:errcheck
+			flush()
+		}
+	}
+
 	for {
 		line, err := reader.ReadString('\n')
-		if err != nil {
-			if err != io.EOF {
-				log.Printf("[proxy] stream read error: %v", err)
-				emitStreamError(fmt.Sprintf("upstream stream error: %v", err))
-			}
+		hasLine := len(line) > 0
+		if err != nil && err != io.EOF {
+			log.Printf("[proxy] stream read error: %v", err)
+			emitStreamError(fmt.Sprintf("upstream stream error: %v", err))
 			break
 		}
 
-		buffer += line
+		if hasLine {
+			// Strip the line terminator (handle both \n and \r\n).
+			line = strings.TrimRight(line, "\n")
+			line = strings.TrimRight(line, "\r")
 
-		if strings.HasSuffix(line, "\n") {
-			lines := strings.Split(strings.TrimSuffix(buffer, "\n"), "\n")
-			buffer = ""
-
-			for _, l := range lines {
-				trimmed := strings.TrimSpace(l)
-				if trimmed == "" {
-					continue
-				}
-
-				translated := TranslateStreamChunk(trimmed, requestModel, state)
-				if translated != "" {
-					w.Write([]byte(translated)) //nolint:errcheck
-					if f, ok := w.(http.Flusher); ok {
-						f.Flush()
-					}
-				}
+			switch {
+			case line == "":
+				// Event boundary — dispatch the accumulated event.
+				dispatchEvent()
+			case strings.HasPrefix(line, ":"):
+				// SSE comment, ignore.
+			case strings.HasPrefix(line, "data:"):
+				// Strip the field name and exactly one optional space.
+				v := line[len("data:"):]
+				v = strings.TrimPrefix(v, " ")
+				dataLines = append(dataLines, v)
+			default:
+				// Other SSE fields (event:, id:, retry:) are not used
+				// by the translator; ignore for now.
 			}
+		}
+
+		if err == io.EOF {
+			break
 		}
 	}
 
-	if strings.TrimSpace(buffer) != "" {
-		translated := TranslateStreamChunk(strings.TrimSpace(buffer), requestModel, state)
-		if translated != "" {
-			w.Write([]byte(translated)) //nolint:errcheck
-			if f, ok := w.(http.Flusher); ok {
-				f.Flush()
-			}
-		}
-	}
+	// Flush any pending event that did not end with a blank line.
+	dispatchEvent()
 
 	// H5: Always flush close events on loop exit. If [DONE] already arrived,
 	// this is a no-op (Flush is idempotent). If upstream closed without
