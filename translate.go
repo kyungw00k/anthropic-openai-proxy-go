@@ -414,6 +414,13 @@ func appendConvertedBlocks(out []OAIMessage, role string, blocks []ContentBlock)
 	return out
 }
 
+// toolErrorPrefix is prepended to tool_result content when the block has
+// is_error=true. OpenAI's Chat Completions API has no native error flag on
+// `tool` role messages, so we use a sentinel prefix to preserve the signal
+// for the model. This is a minor lossy convention, but better than silently
+// dropping the failure marker.
+const toolErrorPrefix = "[tool_error] "
+
 // appendToolResult converts a tool_result block. For user role this emits a
 // `tool` role message (and optionally a follow-up user message carrying any
 // images inside the tool result). For assistant role we cannot emit a `tool`
@@ -425,9 +432,14 @@ func appendToolResult(
 	textParts *[]string,
 	imageParts *[]map[string]interface{},
 ) []OAIMessage {
+	isError := block.IsError != nil && *block.IsError
+
 	if role != "user" {
 		// Inline as text for assistant role.
 		text := flattenToolResultText(block.Content)
+		if isError {
+			text = toolErrorPrefix + text
+		}
 		if text != "" {
 			*textParts = append(*textParts, "Tool result: "+text)
 		}
@@ -435,6 +447,9 @@ func appendToolResult(
 	}
 
 	resultText, imgURLs := splitToolResultContent(block.Content)
+	if isError {
+		resultText = toolErrorPrefix + resultText
+	}
 
 	out = append(out, OAIMessage{
 		Role:       "tool",
@@ -547,8 +562,11 @@ func TranslateResponse(oaiResp *OAIResponse, requestModel string) *AnthropicResp
 			input := json.RawMessage(tc.Function.Arguments)
 			var testParse interface{}
 			if err := json.Unmarshal([]byte(tc.Function.Arguments), &testParse); err != nil {
-				rawObj := map[string]string{"raw": tc.Function.Arguments}
-				input, _ = json.Marshal(rawObj)
+				// OpenAI streaming may emit truncated/partial JSON for tool
+				// arguments. Anthropic's tool_use.input must be a JSON object,
+				// so fall back to an empty object rather than fabricating an
+				// unexpected `raw` parameter that the model never asked for.
+				input = json.RawMessage(`{}`)
 			}
 			content = append(content, ContentBlock{Type: "tool_use", ID: tc.ID, Name: tc.Function.Name, Input: input})
 		}
@@ -565,6 +583,8 @@ func TranslateResponse(oaiResp *OAIResponse, requestModel string) *AnthropicResp
 		stopReason = "tool_use"
 	case "length":
 		stopReason = "max_tokens"
+	case "content_filter":
+		stopReason = "refusal"
 	case "stop":
 		if hasToolCalls {
 			stopReason = "tool_use"
@@ -581,6 +601,13 @@ func TranslateResponse(oaiResp *OAIResponse, requestModel string) *AnthropicResp
 	if oaiResp.Usage != nil {
 		usage.InputTokens = oaiResp.Usage.PromptTokens
 		usage.OutputTokens = oaiResp.Usage.CompletionTokens
+		// OpenAI's prompt_tokens already includes cached tokens, and
+		// Anthropic's input_tokens is likewise the total — so do NOT
+		// subtract here. cache_read_input_tokens is informational.
+		if d := oaiResp.Usage.PromptTokensDetails; d != nil && d.CachedTokens > 0 {
+			c := d.CachedTokens
+			usage.CacheReadInputTokens = &c
+		}
 	}
 
 	id := oaiResp.ID
@@ -588,9 +615,18 @@ func TranslateResponse(oaiResp *OAIResponse, requestModel string) *AnthropicResp
 		id = fmt.Sprintf("msg_%d", time.Now().UnixNano()/1000000)
 	}
 
+	// Prefer the model name returned by the upstream (it may have resolved
+	// an alias or served a more specific snapshot) and fall back to the
+	// originally requested model. We do not apply the model-map reverse
+	// lookup; pass through whatever upstream reported.
+	model := oaiResp.Model
+	if model == "" {
+		model = requestModel
+	}
+
 	return &AnthropicResponse{
 		ID: id, Type: "message", Role: "assistant",
-		Content: content, Model: requestModel, StopReason: stopReason,
+		Content: content, Model: model, StopReason: stopReason,
 		StopSequence: stopSequence, Usage: usage,
 		KVTransferParams: oaiResp.KVTransferParams,
 	}

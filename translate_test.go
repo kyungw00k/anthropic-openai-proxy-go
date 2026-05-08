@@ -251,3 +251,240 @@ func TestTranslateResponseReasoningField(t *testing.T) {
 		t.Errorf("reasoning fallback failed: %+v", a.Content[0])
 	}
 }
+
+func TestTranslateResponseFinishReasonMapping(t *testing.T) {
+	cases := []struct {
+		finish string
+		want   string
+	}{
+		{"tool_calls", "tool_use"},
+		{"function_call", "tool_use"},
+		{"length", "max_tokens"},
+		{"content_filter", "refusal"},
+		{"stop", "end_turn"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.finish, func(t *testing.T) {
+			resp := &OAIResponse{
+				ID: "x",
+				Choices: []OAIChoice{{
+					Message:      OAIMessage{Role: "assistant", Content: json.RawMessage(`"hi"`)},
+					FinishReason: tc.finish,
+				}},
+			}
+			a := TranslateResponse(resp, "claude")
+			if a.StopReason != tc.want {
+				t.Errorf("finish=%q: got stop_reason=%q, want %q", tc.finish, a.StopReason, tc.want)
+			}
+		})
+	}
+}
+
+func TestTranslateResponseUpstreamModelPassthrough(t *testing.T) {
+	resp := &OAIResponse{
+		ID:    "x",
+		Model: "served-model-x",
+		Choices: []OAIChoice{{
+			Message:      OAIMessage{Role: "assistant", Content: json.RawMessage(`"hi"`)},
+			FinishReason: "stop",
+		}},
+	}
+	a := TranslateResponse(resp, "claude-original")
+	if a.Model != "served-model-x" {
+		t.Errorf("model: got %q, want served-model-x", a.Model)
+	}
+}
+
+func TestTranslateResponseUpstreamModelFallback(t *testing.T) {
+	resp := &OAIResponse{
+		ID: "x",
+		Choices: []OAIChoice{{
+			Message:      OAIMessage{Role: "assistant", Content: json.RawMessage(`"hi"`)},
+			FinishReason: "stop",
+		}},
+	}
+	a := TranslateResponse(resp, "claude-fallback")
+	if a.Model != "claude-fallback" {
+		t.Errorf("model: got %q, want claude-fallback", a.Model)
+	}
+}
+
+func TestTranslateResponseMalformedToolCallArgs(t *testing.T) {
+	resp := &OAIResponse{
+		ID: "x",
+		Choices: []OAIChoice{{
+			Message: OAIMessage{
+				Role: "assistant",
+				ToolCalls: []OAIToolCall{{
+					ID:   "tc1",
+					Type: "function",
+					Function: OAIFunction{
+						Name:      "calc",
+						Arguments: "{not json",
+					},
+				}},
+			},
+			FinishReason: "tool_calls",
+		}},
+	}
+	a := TranslateResponse(resp, "claude")
+	var tu *ContentBlock
+	for i := range a.Content {
+		if a.Content[i].Type == "tool_use" {
+			tu = &a.Content[i]
+			break
+		}
+	}
+	if tu == nil {
+		t.Fatalf("tool_use block missing: %+v", a.Content)
+	}
+	got := strings.TrimSpace(string(tu.Input))
+	if got != "{}" {
+		t.Errorf("malformed args: got Input=%q, want \"{}\"", got)
+	}
+	if strings.Contains(got, "raw") {
+		t.Errorf("input should not contain raw fallback: %s", got)
+	}
+}
+
+func TestTranslateResponseCachedTokensMapping(t *testing.T) {
+	resp := &OAIResponse{
+		ID: "x",
+		Choices: []OAIChoice{{
+			Message:      OAIMessage{Role: "assistant", Content: json.RawMessage(`"hi"`)},
+			FinishReason: "stop",
+		}},
+		Usage: &OAIUsage{
+			PromptTokens:     100,
+			CompletionTokens: 20,
+			PromptTokensDetails: &OAIPromptTokensDetails{
+				CachedTokens: 60,
+			},
+		},
+	}
+	a := TranslateResponse(resp, "claude")
+	if a.Usage.InputTokens != 100 {
+		t.Errorf("input_tokens: got %d, want 100 (must NOT be reduced by cached_tokens)", a.Usage.InputTokens)
+	}
+	if a.Usage.CacheReadInputTokens == nil || *a.Usage.CacheReadInputTokens != 60 {
+		t.Errorf("cache_read_input_tokens: got %v, want 60", a.Usage.CacheReadInputTokens)
+	}
+}
+
+func TestTranslateResponseCachedTokensAbsent(t *testing.T) {
+	resp := &OAIResponse{
+		ID: "x",
+		Choices: []OAIChoice{{
+			Message:      OAIMessage{Role: "assistant", Content: json.RawMessage(`"hi"`)},
+			FinishReason: "stop",
+		}},
+		Usage: &OAIUsage{PromptTokens: 100, CompletionTokens: 20},
+	}
+	a := TranslateResponse(resp, "claude")
+	if a.Usage.CacheReadInputTokens != nil {
+		t.Errorf("cache_read_input_tokens should be nil when cached_tokens absent: %v", *a.Usage.CacheReadInputTokens)
+	}
+}
+
+func TestTranslateRequestToolResultIsErrorPrefixed(t *testing.T) {
+	body := `{
+		"model":"m","max_tokens":10,
+		"messages":[{"role":"user","content":[
+			{"type":"tool_result","tool_use_id":"tu1","is_error":true,"content":"file not found"}
+		]}]
+	}`
+	var req AnthropicRequest
+	if err := json.Unmarshal([]byte(body), &req); err != nil {
+		t.Fatal(err)
+	}
+	out, err := TranslateRequest(&req, nil)
+	if err != nil {
+		t.Fatalf("translate: %v", err)
+	}
+	var toolMsg *OAIMessage
+	for i := range out.Messages {
+		if out.Messages[i].Role == "tool" {
+			toolMsg = &out.Messages[i]
+			break
+		}
+	}
+	if toolMsg == nil {
+		t.Fatalf("expected tool role message, got %+v", out.Messages)
+	}
+	if toolMsg.ToolCallID != "tu1" {
+		t.Errorf("tool_call_id: got %q, want tu1", toolMsg.ToolCallID)
+	}
+	var content string
+	if err := json.Unmarshal(toolMsg.Content, &content); err != nil {
+		t.Fatalf("content unmarshal: %v", err)
+	}
+	if !strings.HasPrefix(content, "[tool_error] ") {
+		t.Errorf("content should start with [tool_error] prefix, got %q", content)
+	}
+	if !strings.Contains(content, "file not found") {
+		t.Errorf("original text missing: %q", content)
+	}
+}
+
+func TestTranslateRequestToolResultIsErrorMixedContent(t *testing.T) {
+	body := `{
+		"model":"m","max_tokens":10,
+		"messages":[{"role":"user","content":[
+			{"type":"tool_result","tool_use_id":"tu1","is_error":true,"content":[
+				{"type":"text","text":"boom"},
+				{"type":"image","source":{"type":"url","url":"https://x/y.png"}}
+			]}
+		]}]
+	}`
+	var req AnthropicRequest
+	if err := json.Unmarshal([]byte(body), &req); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := TranslateRequest(&req, nil)
+	var toolMsg *OAIMessage
+	for i := range out.Messages {
+		if out.Messages[i].Role == "tool" {
+			toolMsg = &out.Messages[i]
+			break
+		}
+	}
+	if toolMsg == nil {
+		t.Fatalf("expected tool role message, got %+v", out.Messages)
+	}
+	var content string
+	_ = json.Unmarshal(toolMsg.Content, &content)
+	if !strings.HasPrefix(content, "[tool_error] ") {
+		t.Errorf("mixed-content tool_result: prefix missing in %q", content)
+	}
+	if !strings.Contains(content, "boom") {
+		t.Errorf("text segment lost: %q", content)
+	}
+}
+
+func TestTranslateRequestToolResultIsErrorFalse(t *testing.T) {
+	// is_error=false should NOT add a prefix.
+	body := `{
+		"model":"m","max_tokens":10,
+		"messages":[{"role":"user","content":[
+			{"type":"tool_result","tool_use_id":"tu1","is_error":false,"content":"ok"}
+		]}]
+	}`
+	var req AnthropicRequest
+	_ = json.Unmarshal([]byte(body), &req)
+	out, _ := TranslateRequest(&req, nil)
+	var toolMsg *OAIMessage
+	for i := range out.Messages {
+		if out.Messages[i].Role == "tool" {
+			toolMsg = &out.Messages[i]
+			break
+		}
+	}
+	if toolMsg == nil {
+		t.Fatalf("expected tool role message, got %+v", out.Messages)
+	}
+	var content string
+	_ = json.Unmarshal(toolMsg.Content, &content)
+	if strings.Contains(content, "[tool_error]") {
+		t.Errorf("non-error tool_result must not be prefixed: %q", content)
+	}
+}
