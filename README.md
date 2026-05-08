@@ -8,12 +8,15 @@ Use this with [anthropic-sdk-go](https://github.com/anthropics/anthropic-sdk-go)
 
 - **Translate mode** — Converts Anthropic Messages API ↔ OpenAI Chat Completions format
 - **Passthrough mode** — Forwards Anthropic requests unchanged to an upstream endpoint
-- **Streaming support** — Full SSE streaming with `signature_delta` for thinking blocks
+- **Streaming support** — Full SSE streaming with `signature_delta` for thinking blocks; multi-line `data:` field concatenation per the SSE spec; comment-line keep-alives ignored; idempotent close-event flush on EOF/abort so SDK clients never hang when the upstream disconnects without `[DONE]`
 - **Spec-correct errors** — HTTP-status-driven `error.type` mapping (`invalid_request_error`, `authentication_error`, `billing_error`, `permission_error`, `not_found_error`, `request_too_large`, `rate_limit_error`, `timeout_error`, `overloaded_error`, `api_error`) with `request_id`
+- **Stop-reason coverage** — `tool_calls`/`function_call` → `tool_use`, `length` → `max_tokens`, `content_filter` → `refusal`, vLLM matched-stop → `stop_sequence`
 - **SDK-safe content blocks** — empty `text:""` / `thinking:""` preserved on `content_block_start`
 - **Thinking/Reasoning** — `reasoning_content`/`reasoning` ↔ `thinking` (with signature); `thinking.type` `enabled`/`adaptive` merges into `chat_template_kwargs`; `thinking.display: "omitted"` preserved
-- **Tool use** — `tool_use`, `tool_result`, `tool_choice` (auto/any/tool/none + `disable_parallel_tool_use`); `Tool.type` (custom/bash/code_execution/web_search/web_fetch/text_editor/memory/tool_search) preserved with all server-tool fields (`max_uses`, `allowed_domains`, `max_content_tokens`, …)
-- **Prompt caching** — `cache_control: {type:"ephemeral", ttl:"5m"\|"1h"}` accepted on text/image/document/tool_use/tool_result/system blocks and tool definitions
+- **Tool use** — `tool_use`, `tool_result` (with `is_error: true` preserved as a `[tool_error]` prefix on the OpenAI side, which has no native error flag), `tool_choice` (auto/any/tool/none + OpenAI-style `function` alias + `disable_parallel_tool_use`); malformed streamed tool-call arguments fall back to `{}` instead of fabricating a `{"raw": …}` parameter; `Tool.type` (custom/bash/code_execution/web_search/web_fetch/text_editor/memory/tool_search) preserved with all server-tool fields (`max_uses`, `allowed_domains`, `max_content_tokens`, …)
+- **Tool input schemas** — `$ref` / `$defs` / `definitions` automatically inlined and stripped before being sent upstream so vLLM-grammar / Outlines / Ollama structured-output backends honor SDK-generated schemas; circular references and external `$ref`s are left intact
+- **Prompt caching** — `cache_control: {type:"ephemeral", ttl:"5m"\|"1h"}` accepted on text/image/document/tool_use/tool_result/system blocks and tool definitions; `usage.prompt_tokens_details.cached_tokens` from the upstream surfaces as Anthropic `cache_read_input_tokens` on both the non-stream response and the closing `message_delta`
+- **Upstream model passthrough** — non-stream responses and the streamed `message_start` reflect the model name reported by the upstream (falling back to the request model when omitted), preserving billing/audit signals
 - **Image support** — both base64 (with media_type validation) and URL image sources
 - **Document blocks** — PDF/text/content sources accepted; plain-text inlined for OpenAI upstreams
 - **Search result blocks** — `search_result` content flattened to text
