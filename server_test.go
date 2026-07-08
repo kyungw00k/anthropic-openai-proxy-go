@@ -25,6 +25,30 @@ func newAnthropicBody(stream bool) string {
 	}`, streamStr)
 }
 
+// newAnthropicBodyWithTools is like newAnthropicBody but declares a function
+// tool, so the translated upstream request carries a non-empty tools array.
+func newAnthropicBodyWithTools(stream bool) string {
+	streamStr := "false"
+	if stream {
+		streamStr = "true"
+	}
+	return fmt.Sprintf(`{
+		"model": "claude-3-5-sonnet-20241022",
+		"max_tokens": 64,
+		"stream": %s,
+		"tools": [{
+			"name": "get_weather",
+			"description": "Get current weather",
+			"input_schema": {
+				"type": "object",
+				"properties": {"location": {"type": "string"}},
+				"required": ["location"]
+			}
+		}],
+		"messages": [{"role": "user", "content": "weather in seoul"}]
+	}`, streamStr)
+}
+
 func postMessages(t *testing.T, handler http.Handler, body string, headers map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body))
@@ -343,5 +367,92 @@ func TestHealthEndpoint(t *testing.T) {
 	}
 	if !strings.Contains(rr.Body.String(), `"ok"`) {
 		t.Errorf("expected ok status, got %s", rr.Body.String())
+	}
+}
+
+// ── TestToolStreamForwarding ─────────────────────────────────────────────────
+//
+// GLM-5.2 only streams tool-call parameters as standard OpenAI
+// delta.tool_calls fragments when `tool_stream` is set alongside `stream`.
+// WithToolStream opts the proxy into forwarding that field — but only for a
+// streaming request that actually carries tools. Default behavior leaves it
+// off so non-GLM backends never see the non-standard parameter.
+func TestToolStreamForwarding(t *testing.T) {
+	noop := func(s *Server) {} // stands in for "no option"
+	cases := []struct {
+		name        string
+		opt         Option
+		body        string
+		wantPresent bool
+		wantValue   bool
+	}{
+		{
+			name:        "enabled streaming with tools forwards tool_stream=true",
+			opt:         WithToolStream(true),
+			body:        newAnthropicBodyWithTools(true),
+			wantPresent: true,
+			wantValue:   true,
+		},
+		{
+			name:        "default (opt-in) omits tool_stream",
+			opt:         noop,
+			body:        newAnthropicBodyWithTools(true),
+			wantPresent: false,
+		},
+		{
+			name:        "enabled non-streaming with tools omits tool_stream",
+			opt:         WithToolStream(true),
+			body:        newAnthropicBodyWithTools(false),
+			wantPresent: false,
+		},
+		{
+			name:        "enabled streaming without tools omits tool_stream",
+			opt:         WithToolStream(true),
+			body:        newAnthropicBody(true),
+			wantPresent: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var capturedReq map[string]interface{}
+			var rawBody string
+
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				rawBody = string(body)
+				json.Unmarshal(body, &capturedReq) //nolint:errcheck
+
+				isStream := false
+				if s, ok := capturedReq["stream"].(bool); ok {
+					isStream = s
+				}
+				if isStream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					w.Write([]byte("data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")) //nolint:errcheck
+					w.Write([]byte("data: [DONE]\n\n"))                                                                               //nolint:errcheck
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)) //nolint:errcheck
+			}))
+			defer upstream.Close()
+
+			srv := NewServer(upstream.URL+"/v1/chat/completions", "", tc.opt)
+			rr := postMessages(t, srv.Handler(), tc.body, nil)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d; body: %s", rr.Code, rr.Body.String())
+			}
+
+			got, present := capturedReq["tool_stream"]
+			if present != tc.wantPresent {
+				t.Fatalf("tool_stream presence: got %v, want %v; upstream body: %s", present, tc.wantPresent, rawBody)
+			}
+			if present && got != tc.wantValue {
+				t.Errorf("tool_stream value: got %v, want %v", got, tc.wantValue)
+			}
+		})
 	}
 }

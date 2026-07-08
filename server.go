@@ -30,6 +30,7 @@ type Server struct {
 	mode       Mode
 	client     *http.Client
 	modelMap   map[string]string
+	toolStream bool
 }
 
 // Option configures a Server.
@@ -48,6 +49,21 @@ func WithModelMap(m map[string]string) Option {
 func WithHTTPClient(c *http.Client) Option {
 	return func(s *Server) {
 		s.client = c
+	}
+}
+
+// WithToolStream enables GLM's `tool_stream` parameter on streaming requests
+// that carry tools. When enabled (and the request is streaming with tools),
+// the proxy sends `tool_stream: true` to the upstream so GLM-5.2 streams tool
+// call arguments incrementally as standard OpenAI `delta.tool_calls` fragments
+// instead of emitting them in a single shot. The streaming translator already
+// accumulates those fragments, so this is purely a request-side toggle.
+//
+// Non-GLM OpenAI-compatible backends ignore the field; strict ones may reject
+// the non-standard parameter, so this is opt-in and defaults to off.
+func WithToolStream(enabled bool) Option {
+	return func(s *Server) {
+		s.toolStream = enabled
 	}
 }
 
@@ -150,6 +166,15 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.sendError(w, http.StatusBadRequest, fmt.Sprintf("Translation error: %v", err))
 		return
+	}
+
+	// GLM (and other backends honoring it) only streams tool-call parameters
+	// as standard OpenAI delta.tool_calls fragments when `tool_stream` is set
+	// alongside `stream`. Opt-in via WithToolStream; only meaningful for a
+	// streaming request that actually carries tools.
+	if s.toolStream && oaiReq.Stream && len(oaiReq.Tools) > 0 {
+		ts := true
+		oaiReq.ToolStream = &ts
 	}
 
 	oaiReqBytes, err := json.Marshal(oaiReq)

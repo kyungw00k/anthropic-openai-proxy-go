@@ -328,6 +328,13 @@ type OAIRequest struct {
 	ParallelToolCalls   *bool             `json:"parallel_tool_calls,omitempty"`
 	Stream              bool              `json:"stream,omitempty"`
 	StreamOptions       *OAIStreamOptions `json:"stream_options,omitempty"`
+	// ToolStream enables GLM's streaming of tool-call parameter fragments
+	// (the non-standard `tool_stream` field). GLM-5.2 surfaces tool arguments
+	// incrementally as standard OpenAI `delta.tool_calls[*].function.arguments`
+	// chunks only when this is set alongside `stream=true`. Non-GLM
+	// OpenAI-compatible backends ignore the field; strict ones may reject it,
+	// so it is opt-in (see WithToolStream).
+	ToolStream          *bool             `json:"tool_stream,omitempty"`
 	MaxTokens           int               `json:"max_tokens,omitempty"`
 	MaxCompletionTokens int               `json:"max_completion_tokens,omitempty"`
 	Temperature         *float64          `json:"temperature,omitempty"`

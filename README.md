@@ -13,7 +13,7 @@ Use this with [anthropic-sdk-go](https://github.com/anthropics/anthropic-sdk-go)
 - **Stop-reason coverage** — `tool_calls`/`function_call` → `tool_use`, `length` → `max_tokens`, `content_filter` → `refusal`, vLLM matched-stop → `stop_sequence`
 - **SDK-safe content blocks** — empty `text:""` / `thinking:""` preserved on `content_block_start`
 - **Thinking/Reasoning** — `reasoning_content`/`reasoning` ↔ `thinking` (with signature); `thinking.type` `enabled`/`adaptive` merges into `chat_template_kwargs`; `thinking.display: "omitted"` preserved
-- **Tool use** — `tool_use`, `tool_result` (with `is_error: true` preserved as a `[tool_error]` prefix on the OpenAI side, which has no native error flag), `tool_choice` (auto/any/tool/none + OpenAI-style `function` alias + `disable_parallel_tool_use`); malformed streamed tool-call arguments fall back to `{}` instead of fabricating a `{"raw": …}` parameter; `Tool.type` (custom/bash/code_execution/web_search/web_fetch/text_editor/memory/tool_search) preserved with all server-tool fields (`max_uses`, `allowed_domains`, `max_content_tokens`, …)
+- **Tool use** — `tool_use`, `tool_result` (with `is_error: true` preserved as a `[tool_error]` prefix on the OpenAI side, which has no native error flag), `tool_choice` (auto/any/tool/none + OpenAI-style `function` alias + `disable_parallel_tool_use`); malformed streamed tool-call arguments fall back to `{}` instead of fabricating a `{"raw": …}` parameter; `Tool.type` (custom/bash/code_execution/web_search/web_fetch/text_editor/memory/tool_search) preserved with all server-tool fields (`max_uses`, `allowed_domains`, `max_content_tokens`, …); GLM-5.2's `tool_stream: true` (opt-in via `WithToolStream`) so streamed tool-call arguments arrive as standard `delta.tool_calls` fragments
 - **Tool input schemas** — `$ref` / `$defs` / `definitions` automatically inlined and stripped before being sent upstream so vLLM-grammar / Outlines / Ollama structured-output backends honor SDK-generated schemas; circular references and external `$ref`s are left intact
 - **Prompt caching** — `cache_control: {type:"ephemeral", ttl:"5m"\|"1h"}` accepted on text/image/document/tool_use/tool_result/system blocks and tool definitions; `usage.prompt_tokens_details.cached_tokens` from the upstream surfaces as Anthropic `cache_read_input_tokens` on both the non-stream response and the closing `message_delta`
 - **Upstream model passthrough** — non-stream responses and the streamed `message_start` reflect the model name reported by the upstream (falling back to the request model when omitted), preserving billing/audit signals
@@ -113,6 +113,7 @@ proxy.NewPassthroughServer(baseURL, authToken string, opts ...Option) *Server
 |--------|-------------|
 | `WithModelMap(map[string]string)` | Custom model name mapping |
 | `WithHTTPClient(*http.Client)` | Custom HTTP client for upstream requests |
+| `WithToolStream(bool)` | Forward GLM's non-standard `tool_stream: true` on **streaming** requests that carry tools, so GLM-5.2 emits tool-call arguments incrementally as standard `delta.tool_calls` fragments (off by default; non-GLM backends ignore the field) |
 
 ### Endpoints
 
