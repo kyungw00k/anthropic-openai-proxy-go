@@ -1,34 +1,34 @@
 # anthropic-openai-proxy-go
 
-A Go library that proxies [Anthropic Messages API](https://docs.anthropic.com/en/api/messages) requests to OpenAI-compatible endpoints (and vice versa).
-
-Use this with [anthropic-sdk-go](https://github.com/anthropics/anthropic-sdk-go) to connect Anthropic SDK clients to any OpenAI-compatible backend (Ollama, vLLM, LM Studio, etc.).
+A zero-dependency Go library that proxies [Anthropic Messages API](https://docs.anthropic.com/en/api/messages) requests to OpenAI-compatible endpoints. Point any Anthropic SDK client ([anthropic-sdk-go](https://github.com/anthropics/anthropic-sdk-go), Claude Code, …) at Ollama, vLLM, LM Studio, or any other `chat/completions` backend.
 
 ## Features
 
-- **Translate mode** — Converts Anthropic Messages API ↔ OpenAI Chat Completions format
-- **Passthrough mode** — Forwards Anthropic requests unchanged to an upstream endpoint
-- **Streaming support** — Full SSE streaming with `signature_delta` for thinking blocks; multi-line `data:` field concatenation per the SSE spec; comment-line keep-alives ignored; idempotent close-event flush on EOF/abort so SDK clients never hang when the upstream disconnects without `[DONE]`
-- **Spec-correct errors** — HTTP-status-driven `error.type` mapping (`invalid_request_error`, `authentication_error`, `billing_error`, `permission_error`, `not_found_error`, `request_too_large`, `rate_limit_error`, `timeout_error`, `overloaded_error`, `api_error`) with `request_id`
-- **Stop-reason coverage** — `tool_calls`/`function_call` → `tool_use`, `length` → `max_tokens`, `content_filter` → `refusal`, vLLM matched-stop → `stop_sequence`
-- **SDK-safe content blocks** — empty `text:""` / `thinking:""` preserved on `content_block_start`
-- **Thinking/Reasoning** — `reasoning_content`/`reasoning` ↔ `thinking` (with signature); `thinking.type` `enabled`/`adaptive` merges into `chat_template_kwargs`; `thinking.display: "omitted"` preserved
-- **Tool use** — `tool_use`, `tool_result` (with `is_error: true` preserved as a `[tool_error]` prefix on the OpenAI side, which has no native error flag), `tool_choice` (auto/any/tool/none + OpenAI-style `function` alias + `disable_parallel_tool_use`); malformed streamed tool-call arguments fall back to `{}` instead of fabricating a `{"raw": …}` parameter; `Tool.type` (custom/bash/code_execution/web_search/web_fetch/text_editor/memory/tool_search) preserved with all server-tool fields (`max_uses`, `allowed_domains`, `max_content_tokens`, …); GLM-5.2's `tool_stream: true` (opt-in via `WithToolStream`) so streamed tool-call arguments arrive as standard `delta.tool_calls` fragments
-- **Tool input schemas** — `$ref` / `$defs` / `definitions` automatically inlined and stripped before being sent upstream so vLLM-grammar / Outlines / Ollama structured-output backends honor SDK-generated schemas; circular references and external `$ref`s are left intact
-- **Prompt caching** — `cache_control: {type:"ephemeral", ttl:"5m"\|"1h"}` accepted on text/image/document/tool_use/tool_result/system blocks and tool definitions; `usage.prompt_tokens_details.cached_tokens` from the upstream surfaces as Anthropic `cache_read_input_tokens` on both the non-stream response and the closing `message_delta`
-- **Upstream model passthrough** — non-stream responses and the streamed `message_start` reflect the model name reported by the upstream (falling back to the request model when omitted), preserving billing/audit signals
-- **Image support** — both base64 (with media_type validation) and URL image sources
-- **Document blocks** — PDF/text/content sources accepted; plain-text inlined for OpenAI upstreams
-- **Search result blocks** — `search_result` content flattened to text
-- **Echo round-trips** — `redacted_thinking`, `server_tool_use`, `web_search_tool_result`, all 5 citation location types (`char_location`, `page_location`, `content_block_location`, `web_search_result_location`, `search_result_location`), `citations_delta`
-- **Spec-compliant model list** — `GET /v1/models` returns `id`, `display_name`, `created_at`, `max_input_tokens`, `max_tokens`, and full `capabilities` object
-- **Sampling parameters** — `top_k`, `top_p`, `temperature`, `stop_sequences`, `metadata`, vLLM matched-stop → `stop_sequence`
-- **Request extensions preserved** — `service_tier`, `container`, `inference_geo`, `output_config`, `mcp_servers`, `context_management`, `betas`
-- **Token counting** — `POST /v1/messages/count_tokens` (spec-compliant `{input_tokens}` response in translate mode; forwards to upstream `/tokenize`)
-- **Model mapping** — configurable model name translation
-- **vLLM extensions** — `kv_transfer_params`, `chat_template_kwargs`, `defer_loading` forwarded transparently
-- **Mid-stream errors** — fatal upstream errors emit `event: error` instead of silently dropping
-- **Zero dependencies** — standard library only
+**Modes**
+- **Translate** — Anthropic Messages API ↔ OpenAI Chat Completions
+- **Passthrough** — forward Anthropic requests unchanged to an Anthropic-compatible upstream
+
+**Streaming**
+- Full SSE translation with thinking blocks and `signature_delta`
+- Spec-correct multi-line `data:` handling; keep-alive comments ignored
+- Idempotent close-event flush on EOF/abort — clients never hang when upstream drops without `[DONE]`
+- Mid-stream upstream errors become `event: error`
+
+**Content & tools**
+- Thinking/reasoning (`reasoning_content`/`reasoning` ↔ `thinking`), images (base64 + URL), documents, search results, and all citation types
+- Tool use: `tool_use` / `tool_result` (with `is_error`), every `tool_choice` shape, GLM `tool_stream` (opt-in)
+- Tool schemas: `$ref` / `$defs` inlined for structured-output backends (vLLM grammar, Outlines, Ollama)
+- Prompt caching: `cache_control` breakpoints accepted; `cached_tokens` surfaced as `cache_read_input_tokens`
+
+**Transport**
+- Pooled keep-alive upstream connections with HTTP/2, sized for parallel-subagent fan-out
+- O(n) streaming translation (no quadratic buffering on long responses)
+- Gzip: gzipped client request bodies decoded in translate mode; upstream bodies optionally compressed via `WithRequestGzip`
+
+**Spec fidelity**
+- HTTP-status-driven `error.type` mapping, full stop-reason coverage, spec-compliant `GET /v1/models`
+- `POST /v1/messages/count_tokens` (forwards to upstream `/tokenize` in translate mode)
+- Sampling params, `metadata`, and vLLM extensions (`kv_transfer_params`, `chat_template_kwargs`, `defer_loading`) forwarded
 
 ## Install
 
@@ -40,88 +40,76 @@ go get github.com/kyungw00k/anthropic-openai-proxy-go
 
 ### Translate Mode
 
-Route Anthropic SDK requests to an OpenAI-compatible backend:
-
 ```go
-package main
-
-import (
-    "net/http"
-
-    proxy "github.com/kyungw00k/anthropic-openai-proxy-go"
+srv := proxy.NewServer(
+    "http://localhost:11434/v1/chat/completions", // Ollama, vLLM, etc.
+    "your-api-key",
+    proxy.WithModelMap(map[string]string{
+        "claude-sonnet-4-6":         "llama3.1:70b",
+        "claude-haiku-4-5-20251001": "llama3.1:8b",
+    }),
 )
-
-func main() {
-    srv := proxy.NewServer(
-        "http://localhost:11434/v1/chat/completions", // Ollama, vLLM, etc.
-        "your-api-key",
-        proxy.WithModelMap(map[string]string{
-            "claude-sonnet-4-6":          "llama3.1:70b",
-            "claude-haiku-4-5-20251001":  "llama3.1:8b",
-        }),
-    )
-
-    http.ListenAndServe(":18900", srv.Handler())
-}
+http.ListenAndServe(":18900", srv.Handler())
 ```
 
 ### Passthrough Mode
 
-Forward Anthropic requests to another Anthropic-compatible endpoint:
-
 ```go
-srv := proxy.NewPassthroughServer(
-    "https://api.anthropic.com",
-    "sk-ant-xxx",
-)
+srv := proxy.NewPassthroughServer("https://api.anthropic.com", "sk-ant-xxx")
 http.ListenAndServe(":18900", srv.Handler())
 ```
 
 ### With anthropic-sdk-go
 
-Point the SDK's base URL to the proxy:
-
 ```go
-import (
-    "github.com/anthropics/anthropic-sdk-go"
-    "github.com/anthropics/anthropic-sdk-go/option"
-)
-
 client := anthropic.NewClient(
     option.WithBaseURL("http://127.0.0.1:18900"),
     option.WithAPIKey("any-key"),
 )
 ```
 
-This lets you use the full Anthropic SDK (messages, streaming, tool use) against any OpenAI-compatible backend.
+## Daemon
+
+`cmd/daemon` runs the proxy as a standalone service with graceful shutdown:
+
+```bash
+GATEWAY_URL=http://localhost:11434/v1/chat/completions \
+ANTHROPIC_AUTH_TOKEN=ollama \
+go run ./cmd/daemon
+```
+
+| Env | Default | Description |
+|-----|---------|-------------|
+| `GATEWAY_URL` | — (required) | OpenAI-compatible `/v1/chat/completions` endpoint |
+| `ANTHROPIC_AUTH_TOKEN` | — | Bearer token for the gateway |
+| `PROXY_ADDR` | `127.0.0.1:18900` | Listen address |
+| `ANTHROPIC_DEFAULT_MODEL` | `glm-5-fp8` | Upstream model for unmapped Claude names |
+| `ANTHROPIC_DEFAULT_{SONNET,OPUS,HAIKU}_MODEL` | default model | Per-tier model overrides |
+| `UPSTREAM_GZIP` | `auto` | `off` \| `on` \| `auto` — gzip request bodies to the gateway (see below) |
 
 ## API
 
-### Server
-
 ```go
-// Translate mode: Anthropic → OpenAI
-proxy.NewServer(gatewayURL, gatewayKey string, opts ...Option) *Server
-
-// Passthrough mode: Anthropic → Anthropic
-proxy.NewPassthroughServer(baseURL, authToken string, opts ...Option) *Server
+proxy.NewServer(gatewayURL, gatewayKey string, opts ...Option) *Server       // translate
+proxy.NewPassthroughServer(baseURL, authToken string, opts ...Option) *Server // passthrough
 ```
 
 ### Options
 
 | Option | Description |
 |--------|-------------|
-| `WithModelMap(map[string]string)` | Custom model name mapping |
+| `WithModelMap(map[string]string)` | Claude model name → upstream model name |
 | `WithHTTPClient(*http.Client)` | Custom HTTP client for upstream requests |
-| `WithToolStream(bool)` | Forward GLM's non-standard `tool_stream: true` on **streaming** requests that carry tools, so GLM-5.2 emits tool-call arguments incrementally as standard `delta.tool_calls` fragments (off by default; non-GLM backends ignore the field) |
+| `WithToolStream(bool)` | Send GLM's non-standard `tool_stream: true` on streaming tool requests so tool arguments arrive as incremental `delta.tool_calls` fragments (off by default) |
+| `WithRequestGzip(GzipRequestMode)` | Gzip request bodies to the upstream. `GzipRequestOff` (default) \| `GzipRequestOn` (always; errors surface as-is) \| `GzipRequestAuto` (probe once; on a 400/415 rejection retry uncompressed and cache the decision). Bodies < 1 KiB are never compressed. Pays off on slow/metered links — JSON compresses 4–8×; many backends (vLLM/FastAPI) reject it, hence the default |
 
 ### Endpoints
 
 | Method | Path | Description |
 |--------|------|-------------|
 | POST | `/v1/messages` | Proxy handler |
-| POST | `/v1/messages/count_tokens` | Token counting (forwards to upstream `/tokenize` in translate mode) |
-| GET | `/v1/models` | Model list (translated in translate mode, forwarded in passthrough) |
+| POST | `/v1/messages/count_tokens` | Token counting |
+| GET | `/v1/models` | Model list |
 | GET | `/health` | Health check |
 
 ## Translation Reference
@@ -129,23 +117,17 @@ proxy.NewPassthroughServer(baseURL, authToken string, opts ...Option) *Server
 | Anthropic | OpenAI |
 |-----------|--------|
 | `thinking` content block (`thinking` + `signature`) | `reasoning_content` / `reasoning` field |
-| `redacted_thinking` (input only) | dropped — accepted but not forwarded |
 | `tool_use` content block | `tool_calls` array |
-| `tool_result` content block (`user` role) | `tool` role message (+ follow-up `user` message for embedded images) |
+| `tool_result` block (`user` role) | `tool` role message (+ follow-up `user` message for embedded images) |
 | `tool_choice: auto` / `any` / `none` / `tool` | `tool_choice: "auto"` / `"required"` / `"none"` / `{type:"function",...}` |
-| `image` block (`base64` source) | `image_url` with data URI |
-| `image` block (`url` source) | `image_url` with URL |
-| `system` (string or blocks, billing header stripped) | `system` role message |
+| `image` block (`base64` / `url` source) | `image_url` with data URI / URL |
+| `system` (string or blocks) | `system` role message |
 | `top_k`, `metadata`, `kv_transfer_params`, `chat_template_kwargs` | forwarded as-is |
-| `stop_reason: "tool_use"` | `finish_reason: "tool_calls"` |
-| `stop_reason: "end_turn"` | `finish_reason: "stop"` |
-| `stop_reason: "max_tokens"` | `finish_reason: "length"` |
-| `signature_delta` SSE event | (synthesized after thinking block ends) |
+| `stop_reason: "tool_use"` / `"end_turn"` / `"max_tokens"` | `finish_reason: "tool_calls"` / `"stop"` / `"length"` |
+| `signature_delta` SSE event | synthesized after thinking block ends |
 | `POST /v1/messages/count_tokens` | `POST /v1/tokenize` (vLLM convention) |
-| `GET /v1/models` (Anthropic format) | `GET /v1/models` (OpenAI format) |
+| `GET /v1/models` | `GET /v1/models` |
 
 ## License
 
-MIT
-
-Based on [vruru/anthropic-openai-proxy](https://github.com/vruru/anthropic-openai-proxy).
+MIT. Based on [vruru/anthropic-openai-proxy](https://github.com/vruru/anthropic-openai-proxy).

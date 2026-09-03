@@ -3,12 +3,14 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -22,8 +24,33 @@ const (
 	ModePassthrough Mode = "passthrough"
 )
 
-// Server is an Anthropic proxy that can either translate requests to OpenAI format
-// or forward them unchanged (passthrough) to an upstream Anthropic-compatible endpoint.
+// GzipRequestMode controls whether request bodies sent to the upstream are
+// gzip-compressed (Content-Encoding: gzip).
+//
+// HTTP has no negotiation for request-body codings (Accept-Encoding covers
+// responses only), and support varies by server: some OpenAI-compatible
+// providers accept gzipped request bodies, while FastAPI/Starlette-based
+// stacks (vLLM among them) do not decode them and fail with 400. Hence:
+type GzipRequestMode int
+
+const (
+	// GzipRequestOff never compresses. Default; always safe.
+	GzipRequestOff GzipRequestMode = iota
+	// GzipRequestOn always compresses eligible bodies and surfaces upstream
+	// errors as-is. For upstreams known to accept gzip.
+	GzipRequestOn
+	// GzipRequestAuto probes with a compressed request and, on a 400/415
+	// rejection (which happens before the upstream runs the model, so a
+	// retry is free of double billing), transparently retries uncompressed
+	// once and caches the decision for the process lifetime.
+	GzipRequestAuto
+)
+
+// gzipMinBodySize is the smallest request body considered worth compressing.
+// Below this, gzip overhead exceeds the savings (see e.g. DeepInfra's
+// request-compression guidance).
+const gzipMinBodySize = 1024
+
 type Server struct {
 	gatewayURL string
 	gatewayKey string
@@ -31,6 +58,12 @@ type Server struct {
 	client     *http.Client
 	modelMap   map[string]string
 	toolStream bool
+	gzipMode   GzipRequestMode
+
+	// gzipMu guards the auto-discovered request-compression decision.
+	gzipMu     sync.Mutex
+	gzipProbed bool
+	gzipWorks  bool
 }
 
 // Option configures a Server.
@@ -52,6 +85,72 @@ func WithHTTPClient(c *http.Client) Option {
 	}
 }
 
+// WithRequestGzip controls upstream request-body compression. See
+// GzipRequestMode for the modes; the default is GzipRequestOff.
+func WithRequestGzip(mode GzipRequestMode) Option {
+	return func(s *Server) {
+		s.gzipMode = mode
+	}
+}
+
+// gzipBody compresses body at BestSpeed (ratio within ~10% of default level
+// at several times the throughput — the right trade for a latency-sensitive
+// proxy hop). It returns nil when compression does not pay off, in which case
+// the caller should send the original bytes.
+func gzipBody(body []byte) []byte {
+	if len(body) < gzipMinBodySize {
+		return nil
+	}
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(body); err != nil {
+		return nil
+	}
+	if err := zw.Close(); err != nil {
+		return nil
+	}
+	if buf.Len() >= len(body) {
+		return nil
+	}
+	return buf.Bytes()
+}
+
+// gzipDecision returns whether the next upstream request should be sent
+// compressed, and whether the outcome resolves the auto-probe (for caching).
+func (s *Server) gzipDecision() (compress bool, probing bool) {
+	switch s.gzipMode {
+	case GzipRequestOn:
+		return true, false
+	case GzipRequestAuto:
+		s.gzipMu.Lock()
+		defer s.gzipMu.Unlock()
+		if s.gzipProbed {
+			return s.gzipWorks, false
+		}
+		return true, true
+	default:
+		return false, false
+	}
+}
+
+// gunzipBody decodes a gzip-compressed request body.
+func gunzipBody(body []byte) ([]byte, error) {
+	zr, err := gzip.NewReader(bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close() //nolint:errcheck
+	return io.ReadAll(zr)
+}
+
+// cacheGzipOutcome records an auto-probe outcome.
+func (s *Server) cacheGzipOutcome(works bool) {
+	s.gzipMu.Lock()
+	defer s.gzipMu.Unlock()
+	s.gzipProbed = true
+	s.gzipWorks = works
+}
+
 // WithToolStream enables GLM's `tool_stream` parameter on streaming requests
 // that carry tools. When enabled (and the request is streaming with tools),
 // the proxy sends `tool_stream: true` to the upstream so GLM-5.2 streams tool
@@ -67,13 +166,21 @@ func WithToolStream(enabled bool) Option {
 	}
 }
 
+// newHTTPClient builds the upstream HTTP client. The pool is sized for
+// fan-out traffic (Claude Code runs parallel subagents that easily exceed
+// Go's default MaxIdleConnsPerHost of 2); with too few idle slots the proxy
+// closes healthy keep-alive connections and pays a fresh TCP+TLS handshake
+// on the next request, which lands directly on TTFT. ForceAttemptHTTP2 is
+// set explicitly so h2 multiplexing stays on even if a future change adds
+// a custom TLSClientConfig (which would otherwise disable auto-negotiation).
 func newHTTPClient() *http.Client {
 	return &http.Client{
 		Timeout: 0, // No timeout for streaming
 		Transport: &http.Transport{
-			MaxIdleConns:        100,
-			MaxIdleConnsPerHost: 20,
+			MaxIdleConns:        256,
+			MaxIdleConnsPerHost: 128,
 			IdleConnTimeout:     90 * time.Second,
+			ForceAttemptHTTP2:   true,
 		},
 	}
 }
@@ -156,6 +263,18 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Translate mode decodes a gzipped request body here (some SDK clients
+	// compress uploads); passthrough keeps the bytes and forwards the
+	// Content-Encoding header unchanged instead.
+	if r.Header.Get("Content-Encoding") == "gzip" {
+		decrypted, gerr := gunzipBody(bodyBytes)
+		if gerr != nil {
+			s.sendError(w, http.StatusBadRequest, "Invalid gzip request body")
+			return
+		}
+		bodyBytes = decrypted
+	}
+
 	var anthropicReq AnthropicRequest
 	if err := json.Unmarshal(bodyBytes, &anthropicReq); err != nil {
 		s.sendError(w, http.StatusBadRequest, "Invalid JSON")
@@ -183,30 +302,67 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	gatewayReq, err := http.NewRequestWithContext(r.Context(), "POST", s.gatewayURL, bytes.NewReader(oaiReqBytes))
-	if err != nil {
-		s.sendError(w, http.StatusInternalServerError, "Failed to create gateway request")
-		return
+	// Request-body compression toward the upstream (optional; see
+	// WithRequestGzip). The wire body and its Content-Encoding header are
+	// chosen before dispatch; in auto mode a 400/415 rejection is retried
+	// once uncompressed — safe because those statuses precede model
+	// execution, so no double billing, and nothing has been written to the
+	// client yet.
+	wireBody := oaiReqBytes
+	compress, probing := s.gzipDecision()
+	if compress {
+		if gz := gzipBody(oaiReqBytes); gz != nil {
+			wireBody = gz
+		} else {
+			compress = false
+		}
 	}
 
-	gatewayReq.Header.Set("Content-Type", "application/json")
-	if s.gatewayKey != "" {
-		gatewayReq.Header.Set("Authorization", "Bearer "+s.gatewayKey)
+	doUpstream := func(body []byte, gzipped bool) (*http.Response, error) {
+		gatewayReq, err := http.NewRequestWithContext(r.Context(), "POST", s.gatewayURL, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		gatewayReq.Header.Set("Content-Type", "application/json")
+		if gzipped {
+			gatewayReq.Header.Set("Content-Encoding", "gzip")
+		}
+		if s.gatewayKey != "" {
+			gatewayReq.Header.Set("Authorization", "Bearer "+s.gatewayKey)
+		}
+
+		// Pass through auth from original request
+		if auth := r.Header.Get("Authorization"); auth != "" && s.gatewayKey == "" {
+			gatewayReq.Header.Set("Authorization", auth)
+		}
+		if apiKey := r.Header.Get("x-api-key"); apiKey != "" && s.gatewayKey == "" {
+			gatewayReq.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+		return s.client.Do(gatewayReq)
 	}
 
-	// Pass through auth from original request
-	if auth := r.Header.Get("Authorization"); auth != "" && s.gatewayKey == "" {
-		gatewayReq.Header.Set("Authorization", auth)
-	}
-	if apiKey := r.Header.Get("x-api-key"); apiKey != "" && s.gatewayKey == "" {
-		gatewayReq.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-
-	resp, err := s.client.Do(gatewayReq)
+	resp, err := doUpstream(wireBody, compress)
 	if err != nil {
 		log.Printf("[proxy] gateway error: %v", err)
 		s.sendError(w, http.StatusBadGateway, fmt.Sprintf("Gateway error: %v", err))
 		return
+	}
+
+	if probing && compress && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnsupportedMediaType) {
+		resp.Body.Close() //nolint:errcheck
+		retried, rerr := doUpstream(oaiReqBytes, false)
+		if rerr != nil {
+			log.Printf("[proxy] gateway error (gzip fallback): %v", rerr)
+			s.sendError(w, http.StatusBadGateway, fmt.Sprintf("Gateway error: %v", rerr))
+			return
+		}
+		// The retry outcome settles the probe either way: success means the
+		// rejection was about the encoding; another 400 conservatively
+		// blames gzip too (restarts re-probe).
+		s.cacheGzipOutcome(false)
+		resp = retried
+	} else if probing && compress && resp.StatusCode == http.StatusOK {
+		s.cacheGzipOutcome(true)
 	}
 	defer resp.Body.Close()
 
@@ -247,7 +403,7 @@ func (s *Server) handlePassthrough(w http.ResponseWriter, r *http.Request, bodyB
 	}
 
 	// Forward Anthropic-specific headers unchanged
-	for _, hdr := range []string{"anthropic-version", "anthropic-beta"} {
+	for _, hdr := range []string{"anthropic-version", "anthropic-beta", "content-encoding"} {
 		if v := r.Header.Get(hdr); v != "" {
 			upstreamReq.Header.Set(hdr, v)
 		}
@@ -526,6 +682,14 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.Header.Get("Content-Encoding") == "gzip" {
+		decrypted, gerr := gunzipBody(bodyBytes)
+		if gerr != nil {
+			s.sendError(w, http.StatusBadRequest, "Invalid gzip request body")
+			return
+		}
+		bodyBytes = decrypted
+	}
 	var req AnthropicCountTokensRequest
 	if err := json.Unmarshal(bodyBytes, &req); err != nil {
 		s.sendError(w, http.StatusBadRequest, "Invalid JSON")
@@ -603,7 +767,7 @@ func (s *Server) passthroughTo(w http.ResponseWriter, r *http.Request, bodyBytes
 	}
 	upstreamReq.Header.Set("Content-Type", "application/json")
 	s.applyAnthropicAuth(upstreamReq, r)
-	for _, hdr := range []string{"anthropic-version", "anthropic-beta"} {
+	for _, hdr := range []string{"anthropic-version", "anthropic-beta", "content-encoding"} {
 		if v := r.Header.Get(hdr); v != "" {
 			upstreamReq.Header.Set(hdr, v)
 		}

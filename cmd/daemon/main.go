@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
+	"time"
 
 	proxy "github.com/kyungw00k/anthropic-openai-proxy-go"
 )
@@ -44,32 +47,66 @@ func main() {
 		addr = "127.0.0.1:18900"
 	}
 
-	srv := proxy.NewServer(gatewayURL, authToken, proxy.WithModelMap(map[string]string{
-		"claude-sonnet-4-6":        sonnetModel,
-		"claude-sonnet-4-5":        sonnetModel,
-		"claude-sonnet-4-5-20250514": sonnetModel,
-		"claude-opus-4-6":          opusModel,
-		"claude-opus-4-5":          opusModel,
-		"claude-opus-4-5-20250514":  opusModel,
-		"claude-haiku-4-5":         haikuModel,
-		"claude-haiku-4-5-20251001": haikuModel,
-	}))
+	// UPSTREAM_GZIP=off|on|auto — gzip-compress request bodies sent to the
+	// gateway. "auto" (default) probes once and transparently falls back to
+	// uncompressed on a 400/415 rejection, caching the decision for the
+	// process lifetime.
+	gzipMode := proxy.GzipRequestAuto
+	switch strings.ToLower(os.Getenv("UPSTREAM_GZIP")) {
+	case "off", "0", "false":
+		gzipMode = proxy.GzipRequestOff
+	case "on", "1", "true":
+		gzipMode = proxy.GzipRequestOn
+	}
 
-	fmt.Printf("Proxy: translate (Anthropic -> OpenAI)\n")
-	fmt.Printf("Gateway: %s\n", gatewayURL)
-	fmt.Printf("Listen:  %s\n", addr)
-	fmt.Printf("Models:  sonnet=%s, opus=%s, haiku=%s\n\n", sonnetModel, opusModel, haikuModel)
+	srv := proxy.NewServer(gatewayURL, authToken,
+		proxy.WithModelMap(map[string]string{
+			"claude-sonnet-4-6":          sonnetModel,
+			"claude-sonnet-4-5":          sonnetModel,
+			"claude-sonnet-4-5-20250514": sonnetModel,
+			"claude-opus-4-6":            opusModel,
+			"claude-opus-4-5":            opusModel,
+			"claude-opus-4-5-20250514":   opusModel,
+			"claude-haiku-4-5":           haikuModel,
+			"claude-haiku-4-5-20251001":  haikuModel,
+		}),
+		proxy.WithRequestGzip(gzipMode),
+	)
+
+	httpSrv := &http.Server{
+		Addr:              addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-
 	go func() {
 		<-sigCh
 		fmt.Println("\nShutting down proxy...")
-		os.Exit(0)
+		// Shutdown waits for active streams to finish; SSE connections stay
+		// non-idle for their duration, so bound the grace period and fall
+		// back to a hard close afterwards.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := httpSrv.Shutdown(ctx); err != nil {
+			httpSrv.Close() //nolint:errcheck
+		}
 	}()
 
-	if err := http.ListenAndServe(addr, srv.Handler()); err != nil {
+	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("proxy error: %v", err)
+	}
+}
+
+// gzipModeName renders a GzipRequestMode for the startup banner.
+func gzipModeName(m proxy.GzipRequestMode) string {
+	switch m {
+	case proxy.GzipRequestOn:
+		return "on"
+	case proxy.GzipRequestAuto:
+		return "auto"
+	default:
+		return "off"
 	}
 }

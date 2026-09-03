@@ -17,16 +17,18 @@ type StreamState struct {
 	CachedTokens         int
 	StopReason           string
 	StopSequence         string
-	TextBuffer           string
 	TextBlockStarted     bool
-	ReasoningBuffer      string
 	ThinkingBlockStarted bool
 	ThinkingSignature    string
 	HasToolCalls         bool
 	ToolArgsReplace      map[int]string
-	ToolArgsAppend       map[int]string
-	CurrentToolID        string
-	CurrentToolIdx       int
+	// ToolArgsAppend accumulates streamed tool-call argument fragments
+	// incrementally. strings.Builder keeps a long tool-call stream O(n)
+	// in both copies and allocations; a plain string concat here would be
+	// quadratic over the argument length.
+	ToolArgsAppend map[int]*strings.Builder
+	CurrentToolID  string
+	CurrentToolIdx int
 	// Model is the model name reported by upstream chunks. Captured on the
 	// first chunk that has it; falls back to the request model if upstream
 	// never reports one. We use pattern (b): message_start is emitted with
@@ -43,7 +45,7 @@ type StreamState struct {
 func NewStreamState() *StreamState {
 	return &StreamState{
 		ToolArgsReplace: make(map[int]string),
-		ToolArgsAppend:  make(map[int]string),
+		ToolArgsAppend:  make(map[int]*strings.Builder),
 		StopReason:      "end_turn",
 	}
 }
@@ -120,7 +122,11 @@ func closeToolBlock(state *StreamState) string {
 	}
 	out := ""
 	idx := state.CurrentToolIdx
-	finalArgs := ResolveArgs(state.ToolArgsReplace[idx], state.ToolArgsAppend[idx])
+	appendVal := ""
+	if b := state.ToolArgsAppend[idx]; b != nil {
+		appendVal = b.String()
+	}
+	finalArgs := ResolveArgs(state.ToolArgsReplace[idx], appendVal)
 	if len(finalArgs) > 0 {
 		out += SSE("content_block_delta", ContentBlockDeltaEvent{
 			Type:  "content_block_delta",
@@ -151,25 +157,8 @@ func (s *StreamState) Flush() []byte {
 	out += closeToolBlock(s)
 	out += closeThinkingBlock(s)
 
-	if !s.HasToolCalls {
-		if s.TextBlockStarted {
-			out += closeTextBlock(s)
-		} else if strings.TrimSpace(s.TextBuffer) != "" {
-			// Edge case: buffered text never opened a block — open and close now.
-			out += SSE("content_block_start", ContentBlockStartEvent{
-				Type: "content_block_start", Index: s.BlockIndex,
-				ContentBlock: ContentBlock{Type: "text", Text: ""},
-			})
-			out += SSE("content_block_delta", ContentBlockDeltaEvent{
-				Type:  "content_block_delta",
-				Index: s.BlockIndex,
-				Delta: DeltaBlock{Type: "text_delta", Text: s.TextBuffer},
-			})
-			out += SSE("content_block_stop", ContentBlockStopEvent{
-				Type: "content_block_stop", Index: s.BlockIndex,
-			})
-			s.BlockIndex++
-		}
+	if !s.HasToolCalls && s.TextBlockStarted {
+		out += closeTextBlock(s)
 	}
 
 	var stopSeqPtr *string
@@ -235,10 +224,9 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 		state.Started = true
 		state.BlockIndex = 0
 		state.OutputTokens = 0
-		state.TextBuffer = ""
 		state.HasToolCalls = false
 		state.ToolArgsReplace = make(map[int]string)
-		state.ToolArgsAppend = make(map[int]string)
+		state.ToolArgsAppend = make(map[int]*strings.Builder)
 
 		msgID := chunk.ID
 		if msgID == "" {
@@ -287,7 +275,6 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 	// Tool calls.
 	if len(delta.ToolCalls) > 0 {
 		state.HasToolCalls = true
-		state.TextBuffer = ""
 
 		// Close text/thinking blocks before opening a tool block.
 		if state.TextBlockStarted {
@@ -316,7 +303,7 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 				state.StopReason = "tool_use"
 				state.ToolBlockStarted = true
 				state.ToolArgsReplace[tcIdx] = ""
-				state.ToolArgsAppend[tcIdx] = ""
+				state.ToolArgsAppend[tcIdx] = &strings.Builder{}
 
 				out += SSE("content_block_start", ContentBlockStartEvent{
 					Type: "content_block_start", Index: state.BlockIndex,
@@ -329,7 +316,12 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 
 			if tc.Function.Arguments != "" {
 				state.ToolArgsReplace[tcIdx] = tc.Function.Arguments
-				state.ToolArgsAppend[tcIdx] += tc.Function.Arguments
+				b := state.ToolArgsAppend[tcIdx]
+				if b == nil {
+					b = &strings.Builder{}
+					state.ToolArgsAppend[tcIdx] = b
+				}
+				b.WriteString(tc.Function.Arguments)
 			}
 		}
 	}
@@ -356,7 +348,6 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 			Index: state.BlockIndex,
 			Delta: DeltaBlock{Type: "thinking_delta", Thinking: reasoning},
 		})
-		state.ReasoningBuffer += reasoning
 	}
 
 	// Text content deltas.
@@ -379,7 +370,6 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 			Index: state.BlockIndex,
 			Delta: DeltaBlock{Type: "text_delta", Text: delta.Content},
 		})
-		state.TextBuffer += delta.Content
 	}
 
 	// Finish reason and stop sequence.
