@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 )
@@ -29,10 +30,11 @@ const maxSchemaDepth = 100
 //   - On any error (malformed JSON, etc.) the original schema is returned
 //     unchanged so we never block a request because of sanitization.
 //
-// The transformation is a no-op when the schema has no $defs/definitions,
-// so the cost on the common path is one Unmarshal of the top-level object.
+// The transformation is a no-op when the schema has no $defs/definitions;
+// that common path is a substring check with no parse.
 func sanitizeInputSchema(raw json.RawMessage) json.RawMessage {
-	if len(raw) == 0 {
+	// No defs table means nothing to inline; skip the parse entirely.
+	if !bytes.Contains(raw, []byte(`"$defs"`)) && !bytes.Contains(raw, []byte(`"definitions"`)) {
 		return raw
 	}
 	var root any

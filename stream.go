@@ -29,6 +29,9 @@ type StreamState struct {
 	ToolArgsAppend map[int]*strings.Builder
 	CurrentToolID  string
 	CurrentToolIdx int
+	// OmitThinking suppresses thinking_delta text (request thinking.display
+	// "omitted"); the block still opens and closes with its signature.
+	OmitThinking bool
 	// Model is the model name reported by upstream chunks. Captured on the
 	// first chunk that has it; falls back to the request model if upstream
 	// never reports one. We use pattern (b): message_start is emitted with
@@ -53,7 +56,7 @@ func NewStreamState() *StreamState {
 // SSE formats an event as Server-Sent Event.
 func SSE(eventType string, dataObj interface{}) string {
 	data, _ := json.Marshal(dataObj)
-	return fmt.Sprintf("event: %s\ndata: %s\n\n", eventType, string(data))
+	return "event: " + eventType + "\ndata: " + string(data) + "\n\n"
 }
 
 // ResolveArgs chooses the best arguments from dual buffers via JSON validation.
@@ -156,10 +159,7 @@ func (s *StreamState) Flush() []byte {
 	out := ""
 	out += closeToolBlock(s)
 	out += closeThinkingBlock(s)
-
-	if !s.HasToolCalls && s.TextBlockStarted {
-		out += closeTextBlock(s)
-	}
+	out += closeTextBlock(s)
 
 	var stopSeqPtr *string
 	if s.StopSequence != "" {
@@ -186,6 +186,24 @@ func (s *StreamState) Flush() []byte {
 	})
 	out += SSE("message_stop", MessageStopEvent{Type: "message_stop"})
 	return []byte(out)
+}
+
+// recordUsage folds a chunk's usage into the state, ignoring zero counts so a
+// later sparse chunk cannot erase earlier totals.
+func (s *StreamState) recordUsage(u *OAIUsage) {
+	if u == nil {
+		return
+	}
+	if u.PromptTokens > 0 {
+		input, cached := u.split()
+		s.InputTokens = input
+		if cached > 0 {
+			s.CachedTokens = cached
+		}
+	}
+	if u.CompletionTokens > 0 {
+		s.OutputTokens = u.CompletionTokens
+	}
 }
 
 // TranslateStreamChunk converts an OpenAI SSE chunk to Anthropic SSE format.
@@ -232,10 +250,13 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 		if msgID == "" {
 			msgID = fmt.Sprintf("msg_%d", time.Now().UnixNano()/1000000)
 		}
+		startUsage := MessageStartUsage{}
 		if chunk.Usage != nil {
-			state.InputTokens = chunk.Usage.PromptTokens
-			if chunk.Usage.PromptTokensDetails != nil && chunk.Usage.PromptTokensDetails.CachedTokens > 0 {
-				state.CachedTokens = chunk.Usage.PromptTokensDetails.CachedTokens
+			state.InputTokens, state.CachedTokens = chunk.Usage.split()
+			startUsage.InputTokens = state.InputTokens
+			if state.CachedTokens > 0 {
+				ct := state.CachedTokens
+				startUsage.CacheReadInputTokens = &ct
 			}
 		}
 
@@ -251,22 +272,14 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 			Message: MessageStartEventMessage{
 				ID: msgID, Type: "message", Role: "assistant",
 				Content: []ContentBlock{}, Model: emitModel,
-				Usage: MessageStartUsage{InputTokens: state.InputTokens},
+				Usage: startUsage,
 			},
 		})
 	}
 
 	// Final chunk (usage-only, no choices).
 	if len(chunk.Choices) == 0 {
-		if chunk.Usage != nil {
-			state.InputTokens = chunk.Usage.PromptTokens
-			if chunk.Usage.CompletionTokens > 0 {
-				state.OutputTokens = chunk.Usage.CompletionTokens
-			}
-			if chunk.Usage.PromptTokensDetails != nil && chunk.Usage.PromptTokensDetails.CachedTokens > 0 {
-				state.CachedTokens = chunk.Usage.PromptTokensDetails.CachedTokens
-			}
-		}
+		state.recordUsage(chunk.Usage)
 		return out
 	}
 
@@ -343,11 +356,13 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 				ContentBlock: ContentBlock{Type: "thinking", Thinking: ""},
 			})
 		}
-		out += SSE("content_block_delta", ContentBlockDeltaEvent{
-			Type:  "content_block_delta",
-			Index: state.BlockIndex,
-			Delta: DeltaBlock{Type: "thinking_delta", Thinking: reasoning},
-		})
+		if !state.OmitThinking {
+			out += SSE("content_block_delta", ContentBlockDeltaEvent{
+				Type:  "content_block_delta",
+				Index: state.BlockIndex,
+				Delta: DeltaBlock{Type: "thinking_delta", Thinking: reasoning},
+			})
+		}
 	}
 
 	// Text content deltas.
@@ -399,17 +414,7 @@ func TranslateStreamChunk(line, requestModel string, state *StreamState) string 
 		}
 	}
 
-	if chunk.Usage != nil {
-		if chunk.Usage.PromptTokens > 0 {
-			state.InputTokens = chunk.Usage.PromptTokens
-		}
-		if chunk.Usage.CompletionTokens > 0 {
-			state.OutputTokens = chunk.Usage.CompletionTokens
-		}
-		if chunk.Usage.PromptTokensDetails != nil && chunk.Usage.PromptTokensDetails.CachedTokens > 0 {
-			state.CachedTokens = chunk.Usage.PromptTokensDetails.CachedTokens
-		}
-	}
+	state.recordUsage(chunk.Usage)
 
 	return out
 }

@@ -415,8 +415,9 @@ func TestTranslateResponseCachedTokensMapping(t *testing.T) {
 		},
 	}
 	a := TranslateResponse(resp, "claude")
-	if a.Usage.InputTokens != 100 {
-		t.Errorf("input_tokens: got %d, want 100 (must NOT be reduced by cached_tokens)", a.Usage.InputTokens)
+	// Anthropic: total input = input_tokens + cache_read_input_tokens (+ cache_creation).
+	if a.Usage.InputTokens != 40 {
+		t.Errorf("input_tokens: got %d, want 40 (prompt_tokens minus cached_tokens)", a.Usage.InputTokens)
 	}
 	if a.Usage.CacheReadInputTokens == nil || *a.Usage.CacheReadInputTokens != 60 {
 		t.Errorf("cache_read_input_tokens: got %v, want 60", a.Usage.CacheReadInputTokens)

@@ -101,17 +101,9 @@ type ContentBlock struct {
 	Title   string `json:"title,omitempty"`
 	Context string `json:"context,omitempty"`
 
-	// search_result
-	SearchSource string `json:"-"` // alias for `source` when type=search_result
-	// `source` is reused via ContentSource for both image and search_result/document
-
 	// prompt-caching breakpoint
 	CacheControl *CacheControlEphemeral `json:"cache_control,omitempty"`
 }
-
-// ImageSource is kept as an alias of ContentSource for backwards compatibility
-// with code constructing image blocks; new code should use ContentSource.
-type ImageSource = ContentSource
 
 // ContentSource is the polymorphic source field on image, document, and
 // search_result blocks. Different fields are used depending on Type.
@@ -277,17 +269,8 @@ type AnthropicResponse struct {
 	StopSequence *string        `json:"stop_sequence"`
 	Usage        AnthropicUsage `json:"usage"`
 
-	// Spec extensions (echo-only when fronting an OpenAI-compatible upstream).
-	ServiceTier string                 `json:"service_tier,omitempty"`
-	Container   *AnthropicContainerRef `json:"container,omitempty"`
-
 	// vLLM-specific passthrough
 	KVTransferParams json.RawMessage `json:"kv_transfer_params,omitempty"`
-}
-
-// AnthropicContainerRef identifies the container associated with a response.
-type AnthropicContainerRef struct {
-	ID string `json:"id"`
 }
 
 type AnthropicUsage struct {
@@ -310,12 +293,7 @@ type AnthropicCountTokensRequest struct {
 
 // AnthropicCountTokensResponse is the response for POST /v1/messages/count_tokens.
 type AnthropicCountTokensResponse struct {
-	InputTokens       int                         `json:"input_tokens"`
-	ContextManagement *AnthropicContextManagement `json:"context_management,omitempty"`
-}
-
-type AnthropicContextManagement struct {
-	OriginalInputTokens int `json:"original_input_tokens"`
+	InputTokens int `json:"input_tokens"`
 }
 
 // ── OpenAI Types ─────────────────────────────────────────────────
@@ -342,6 +320,10 @@ type OAIRequest struct {
 	TopK                *int              `json:"top_k,omitempty"`
 	Stop                []string          `json:"stop,omitempty"`
 	Metadata            json.RawMessage   `json:"metadata,omitempty"`
+	// ResponseFormat carries Anthropic's output_config.format (structured outputs).
+	ResponseFormat json.RawMessage `json:"response_format,omitempty"`
+	// ReasoningEffort carries output_config.effort; opt-in (see WithReasoningEffort).
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 
 	// vLLM-specific passthrough
 	KVTransferParams   json.RawMessage `json:"kv_transfer_params,omitempty"`
@@ -405,6 +387,7 @@ type OAIToolFunction struct {
 	Description  string          `json:"description,omitempty"`
 	Parameters   json.RawMessage `json:"parameters,omitempty"`
 	DeferLoading *bool           `json:"defer_loading,omitempty"`
+	Strict       *bool           `json:"strict,omitempty"`
 }
 
 type OAIResponse struct {
@@ -437,6 +420,16 @@ type OAIUsage struct {
 // cache_read_input_tokens.
 type OAIPromptTokensDetails struct {
 	CachedTokens int `json:"cached_tokens,omitempty"`
+}
+
+// split returns Anthropic-style (input, cacheRead) token counts. OpenAI's
+// prompt_tokens includes cached tokens while Anthropic's input_tokens excludes
+// them (total = input_tokens + cache_read_input_tokens + cache_creation_input_tokens).
+func (u *OAIUsage) split() (input, cacheRead int) {
+	if d := u.PromptTokensDetails; d != nil && d.CachedTokens > 0 && d.CachedTokens <= u.PromptTokens {
+		cacheRead = d.CachedTokens
+	}
+	return u.PromptTokens - cacheRead, cacheRead
 }
 
 type OAIStreamChunk struct {
@@ -490,8 +483,9 @@ type MessageStartEventMessage struct {
 }
 
 type MessageStartUsage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
+	InputTokens          int  `json:"input_tokens"`
+	OutputTokens         int  `json:"output_tokens"`
+	CacheReadInputTokens *int `json:"cache_read_input_tokens,omitempty"`
 }
 
 type ContentBlockStartEvent struct {
@@ -550,11 +544,6 @@ type MessageDeltaUsage struct {
 }
 
 type MessageStopEvent struct {
-	Type string `json:"type"`
-}
-
-// PingEvent is a keepalive event Anthropic sends every ~30s during long streams.
-type PingEvent struct {
 	Type string `json:"type"`
 }
 

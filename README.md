@@ -6,7 +6,7 @@ A zero-dependency Go library that proxies [Anthropic Messages API](https://docs.
 
 **Modes**
 - **Translate** — Anthropic Messages API ↔ OpenAI Chat Completions
-- **Passthrough** — forward Anthropic requests unchanged to an Anthropic-compatible upstream
+- **Passthrough** — reverse-proxy Anthropic requests unchanged (headers, query, body) to an Anthropic-compatible upstream, flushing each SSE event immediately
 
 **Streaming**
 - Full SSE translation with thinking blocks and `signature_delta`
@@ -16,9 +16,11 @@ A zero-dependency Go library that proxies [Anthropic Messages API](https://docs.
 
 **Content & tools**
 - Thinking/reasoning (`reasoning_content`/`reasoning` ↔ `thinking`), images (base64 + URL), documents, search results, and all citation types
-- Tool use: `tool_use` / `tool_result` (with `is_error`), every `tool_choice` shape, GLM `tool_stream` (opt-in)
+- Tool use: `tool_use` / `tool_result` (with `is_error`), every `tool_choice` shape, `strict`, GLM `tool_stream` (opt-in); Anthropic-hosted server tools are not advertised upstream
+- Structured outputs: `output_config.format` → `response_format`; `output_config.effort` → `reasoning_effort` (opt-in)
+- Mid-conversation `role: "system"` messages forwarded in place; `thinking.display: "omitted"` honored
 - Tool schemas: `$ref` / `$defs` inlined for structured-output backends (vLLM grammar, Outlines, Ollama)
-- Prompt caching: `cache_control` breakpoints accepted; `cached_tokens` surfaced as `cache_read_input_tokens`
+- Prompt caching: `cache_control` breakpoints accepted; `cached_tokens` surfaced as `cache_read_input_tokens` and excluded from `input_tokens`, as in the Anthropic usage model
 
 **Transport**
 - Pooled keep-alive upstream connections with HTTP/2, sized for parallel-subagent fan-out
@@ -27,7 +29,8 @@ A zero-dependency Go library that proxies [Anthropic Messages API](https://docs.
 
 **Spec fidelity**
 - HTTP-status-driven `error.type` mapping, full stop-reason coverage, spec-compliant `GET /v1/models`
-- `POST /v1/messages/count_tokens` (forwards to upstream `/tokenize` in translate mode)
+- `POST /v1/messages/count_tokens` (forwards to upstream `/tokenize` in translate mode; byte-length estimate when the upstream has none)
+- Upstream `Retry-After` and `error.message` passed through on errors
 - Sampling params, `metadata`, and vLLM extensions (`kv_transfer_params`, `chat_template_kwargs`, `defer_loading`) forwarded
 
 ## Install
@@ -86,6 +89,7 @@ go run ./cmd/daemon
 | `ANTHROPIC_DEFAULT_MODEL` | `glm-5-fp8` | Upstream model for unmapped Claude names |
 | `ANTHROPIC_DEFAULT_{SONNET,OPUS,HAIKU}_MODEL` | default model | Per-tier model overrides |
 | `UPSTREAM_GZIP` | `auto` | `off` \| `on` \| `auto` — gzip request bodies to the gateway (see below) |
+| `UPSTREAM_REASONING_EFFORT` | — | `1` forwards `output_config.effort` as `reasoning_effort` |
 
 ## API
 
@@ -101,6 +105,7 @@ proxy.NewPassthroughServer(baseURL, authToken string, opts ...Option) *Server //
 | `WithModelMap(map[string]string)` | Claude model name → upstream model name |
 | `WithHTTPClient(*http.Client)` | Custom HTTP client for upstream requests |
 | `WithToolStream(bool)` | Send GLM's non-standard `tool_stream: true` on streaming tool requests so tool arguments arrive as incremental `delta.tool_calls` fragments (off by default) |
+| `WithReasoningEffort(bool)` | Forward `output_config.effort` as OpenAI `reasoning_effort` (`xhigh`/`max` → `high`). Off by default: backends serving non-reasoning models may reject it |
 | `WithRequestGzip(GzipRequestMode)` | Gzip request bodies to the upstream. `GzipRequestOff` (default) \| `GzipRequestOn` (always; errors surface as-is) \| `GzipRequestAuto` (probe once; on a 400/415 rejection retry uncompressed and cache the decision). Bodies < 1 KiB are never compressed. Pays off on slow/metered links — JSON compresses 4–8×; many backends (vLLM/FastAPI) reject it, hence the default |
 
 ### Endpoints
@@ -121,11 +126,14 @@ proxy.NewPassthroughServer(baseURL, authToken string, opts ...Option) *Server //
 | `tool_result` block (`user` role) | `tool` role message (+ follow-up `user` message for embedded images) |
 | `tool_choice: auto` / `any` / `none` / `tool` | `tool_choice: "auto"` / `"required"` / `"none"` / `{type:"function",...}` |
 | `image` block (`base64` / `url` source) | `image_url` with data URI / URL |
-| `system` (string or blocks) | `system` role message |
+| `system` (string or blocks), `role: "system"` in `messages` | `system` role message |
+| `output_config.format` (`json_schema`) | `response_format` (`json_schema`, strict) |
+| `tools[].strict` | `tools[].function.strict` |
+| `usage.input_tokens` + `cache_read_input_tokens` | `prompt_tokens` (includes `cached_tokens`) |
 | `top_k`, `metadata`, `kv_transfer_params`, `chat_template_kwargs` | forwarded as-is |
 | `stop_reason: "tool_use"` / `"end_turn"` / `"max_tokens"` | `finish_reason: "tool_calls"` / `"stop"` / `"length"` |
 | `signature_delta` SSE event | synthesized after thinking block ends |
-| `POST /v1/messages/count_tokens` | `POST /v1/tokenize` (vLLM convention) |
+| `POST /v1/messages/count_tokens` | `POST /v1/tokenize` (vLLM convention; ~4 bytes/token estimate on 404/405) |
 | `GET /v1/models` | `GET /v1/models` |
 
 ## License

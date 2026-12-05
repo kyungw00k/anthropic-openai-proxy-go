@@ -71,6 +71,8 @@ func main() {
 			"claude-haiku-4-5-20251001":  haikuModel,
 		}),
 		proxy.WithRequestGzip(gzipMode),
+		// UPSTREAM_REASONING_EFFORT=1 — forward output_config.effort as reasoning_effort.
+		proxy.WithReasoningEffort(os.Getenv("UPSTREAM_REASONING_EFFORT") == "1"),
 	)
 
 	httpSrv := &http.Server{
@@ -96,17 +98,5 @@ func main() {
 
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("proxy error: %v", err)
-	}
-}
-
-// gzipModeName renders a GzipRequestMode for the startup banner.
-func gzipModeName(m proxy.GzipRequestMode) string {
-	switch m {
-	case proxy.GzipRequestOn:
-		return "on"
-	case proxy.GzipRequestAuto:
-		return "auto"
-	default:
-		return "off"
 	}
 }
