@@ -1,8 +1,6 @@
 // Package proxy provides an Anthropic Messages API proxy that can either
 // translate requests to OpenAI Chat Completions format or forward them
 // unchanged (passthrough) to an upstream Anthropic-compatible endpoint.
-//
-// Based on github.com/vruru/anthropic-openai-proxy (MIT License).
 package proxy
 
 import (

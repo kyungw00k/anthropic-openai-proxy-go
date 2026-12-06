@@ -86,8 +86,8 @@ go run ./cmd/daemon
 | `GATEWAY_URL` | — (required) | OpenAI-compatible `/v1/chat/completions` endpoint |
 | `ANTHROPIC_AUTH_TOKEN` | — | Bearer token for the gateway |
 | `PROXY_ADDR` | `127.0.0.1:18900` | Listen address |
-| `ANTHROPIC_DEFAULT_MODEL` | `glm-5-fp8` | Upstream model for unmapped Claude names |
-| `ANTHROPIC_DEFAULT_{SONNET,OPUS,HAIKU}_MODEL` | default model | Per-tier model overrides |
+| `ANTHROPIC_DEFAULT_MODEL` | — | Upstream model for the known Claude model names; unset = model names are forwarded unchanged |
+| `ANTHROPIC_DEFAULT_{SONNET,OPUS,HAIKU}_MODEL` | `ANTHROPIC_DEFAULT_MODEL` | Per-tier model overrides |
 | `UPSTREAM_GZIP` | `auto` | `off` \| `on` \| `auto` — gzip request bodies to the gateway (see below) |
 | `UPSTREAM_REASONING_EFFORT` | — | `1` forwards `output_config.effort` as `reasoning_effort` |
 
@@ -138,4 +138,4 @@ proxy.NewPassthroughServer(baseURL, authToken string, opts ...Option) *Server //
 
 ## License
 
-MIT. Based on [vruru/anthropic-openai-proxy](https://github.com/vruru/anthropic-openai-proxy).
+MIT.
