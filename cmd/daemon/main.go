@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"os/signal"
@@ -22,10 +23,9 @@ func main() {
 		log.Fatal("GATEWAY_URL is required")
 	}
 
+	// No built-in default: with nothing configured, Claude model names are
+	// forwarded to the gateway unchanged.
 	defaultModel := os.Getenv("ANTHROPIC_DEFAULT_MODEL")
-	if defaultModel == "" {
-		defaultModel = "glm-5-fp8"
-	}
 
 	sonnetModel := os.Getenv("ANTHROPIC_DEFAULT_SONNET_MODEL")
 	if sonnetModel == "" {
@@ -59,17 +59,20 @@ func main() {
 		gzipMode = proxy.GzipRequestOn
 	}
 
+	modelMap := map[string]string{
+		"claude-sonnet-4-6":          sonnetModel,
+		"claude-sonnet-4-5":          sonnetModel,
+		"claude-sonnet-4-5-20250514": sonnetModel,
+		"claude-opus-4-6":            opusModel,
+		"claude-opus-4-5":            opusModel,
+		"claude-opus-4-5-20250514":   opusModel,
+		"claude-haiku-4-5":           haikuModel,
+		"claude-haiku-4-5-20251001":  haikuModel,
+	}
+	maps.DeleteFunc(modelMap, func(_, upstream string) bool { return upstream == "" })
+
 	srv := proxy.NewServer(gatewayURL, authToken,
-		proxy.WithModelMap(map[string]string{
-			"claude-sonnet-4-6":          sonnetModel,
-			"claude-sonnet-4-5":          sonnetModel,
-			"claude-sonnet-4-5-20250514": sonnetModel,
-			"claude-opus-4-6":            opusModel,
-			"claude-opus-4-5":            opusModel,
-			"claude-opus-4-5-20250514":   opusModel,
-			"claude-haiku-4-5":           haikuModel,
-			"claude-haiku-4-5-20251001":  haikuModel,
-		}),
+		proxy.WithModelMap(modelMap),
 		proxy.WithRequestGzip(gzipMode),
 		// UPSTREAM_REASONING_EFFORT=1 — forward output_config.effort as reasoning_effort.
 		proxy.WithReasoningEffort(os.Getenv("UPSTREAM_REASONING_EFFORT") == "1"),
