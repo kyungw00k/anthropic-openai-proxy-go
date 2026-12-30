@@ -230,6 +230,18 @@ func translateOutputConfig(raw json.RawMessage, req *OAIRequest, withEffort bool
 	}
 }
 
+// isJSONObject reports whether s is a single JSON object. Anthropic
+// tool_use.input must be an object, so tool-call arguments that parse as
+// any other JSON value (array, string, number, null) are not usable as-is.
+func isJSONObject(s string) bool {
+	t := strings.TrimSpace(s)
+	if !strings.HasPrefix(t, "{") {
+		return false
+	}
+	var obj map[string]json.RawMessage
+	return json.Unmarshal([]byte(t), &obj) == nil
+}
+
 // jsonString marshals s as a JSON string literal (encoded RawMessage).
 func jsonString(s string) json.RawMessage {
 	b, _ := json.Marshal(s)
@@ -611,12 +623,13 @@ func TranslateResponse(oaiResp *OAIResponse, requestModel string) *AnthropicResp
 	if hasToolCalls {
 		for _, tc := range msg.ToolCalls {
 			input := json.RawMessage(tc.Function.Arguments)
-			var testParse interface{}
-			if err := json.Unmarshal([]byte(tc.Function.Arguments), &testParse); err != nil {
+			if !isJSONObject(tc.Function.Arguments) {
 				// OpenAI streaming may emit truncated/partial JSON for tool
-				// arguments. Anthropic's tool_use.input must be a JSON object,
-				// so fall back to an empty object rather than fabricating an
-				// unexpected `raw` parameter that the model never asked for.
+				// arguments, and some backends emit a valid JSON array or
+				// scalar instead of an object. Anthropic's tool_use.input
+				// must be a JSON object, so fall back to an empty object
+				// rather than fabricating an unexpected `raw` parameter
+				// that the model never asked for.
 				input = json.RawMessage(`{}`)
 			}
 			content = append(content, ContentBlock{Type: "tool_use", ID: tc.ID, Name: tc.Function.Name, Input: input})

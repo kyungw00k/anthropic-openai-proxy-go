@@ -95,6 +95,24 @@ func TestStreamToolCallEmitsBlocks(t *testing.T) {
 	}
 }
 
+// Streamed arguments that form valid JSON but not an object must not reach
+// the client as input_json_delta either: the accumulated tool_use.input has
+// to be an object, so the block closes with {} instead.
+func TestStreamNonObjectToolCallArgs(t *testing.T) {
+	out := feed(t, "claude", []string{
+		`data: {"id":"c1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"calc","arguments":""}}]},"finish_reason":""}]}`,
+		`data: {"id":"c1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"[1,2]"}}]},"finish_reason":""}]}`,
+		`data: {"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+		`data: [DONE]`,
+	})
+	if strings.Contains(out, `"partial_json":"[1,2]"`) {
+		t.Errorf("non-object arguments emitted as input_json_delta:\n%s", out)
+	}
+	if !strings.Contains(out, `"partial_json":"{}"`) {
+		t.Errorf("expected {} input_json_delta fallback:\n%s", out)
+	}
+}
+
 // H1: content_filter finish_reason maps to refusal stop_reason.
 func TestStreamContentFilterMapsToRefusal(t *testing.T) {
 	out := feed(t, "claude", []string{

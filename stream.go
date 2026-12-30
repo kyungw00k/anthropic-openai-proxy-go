@@ -59,10 +59,19 @@ func SSE(eventType string, dataObj interface{}) string {
 	return "event: " + eventType + "\ndata: " + string(data) + "\n\n"
 }
 
-// ResolveArgs chooses the best arguments from dual buffers via JSON validation.
+// ResolveArgs chooses the best arguments from dual buffers via JSON
+// validation. A buffer holding a JSON object wins over one holding any
+// other JSON value, because the accumulated Anthropic tool_use.input
+// must be an object.
 func ResolveArgs(replaceVal, appendVal string) string {
 	if replaceVal == "" && appendVal == "" {
 		return ""
+	}
+	if isJSONObject(replaceVal) {
+		return replaceVal
+	}
+	if isJSONObject(appendVal) {
+		return appendVal
 	}
 	if replaceVal != "" {
 		var test interface{}
@@ -130,6 +139,12 @@ func closeToolBlock(state *StreamState) string {
 		appendVal = b.String()
 	}
 	finalArgs := ResolveArgs(state.ToolArgsReplace[idx], appendVal)
+	if len(finalArgs) > 0 && !isJSONObject(finalArgs) {
+		// Malformed or non-object arguments would leave the client with a
+		// tool_use.input that is not an object; close with {} instead,
+		// matching the non-streaming fallback in TranslateResponse.
+		finalArgs = "{}"
+	}
 	if len(finalArgs) > 0 {
 		out += SSE("content_block_delta", ContentBlockDeltaEvent{
 			Type:  "content_block_delta",
