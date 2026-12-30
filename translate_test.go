@@ -399,6 +399,42 @@ func TestTranslateResponseMalformedToolCallArgs(t *testing.T) {
 	}
 }
 
+// Valid JSON that is not an object (array, string, number, null) is just as
+// unusable as malformed JSON: Anthropic tool_use.input must be an object, so
+// it must fall back to {} instead of passing through.
+func TestTranslateResponseNonObjectToolCallArgs(t *testing.T) {
+	for _, args := range []string{`[1,2]`, `"calc"`, `42`, `true`, `null`} {
+		resp := &OAIResponse{
+			ID: "x",
+			Choices: []OAIChoice{{
+				Message: OAIMessage{
+					Role: "assistant",
+					ToolCalls: []OAIToolCall{{
+						ID:       "tc1",
+						Type:     "function",
+						Function: OAIFunction{Name: "calc", Arguments: args},
+					}},
+				},
+				FinishReason: "tool_calls",
+			}},
+		}
+		a := TranslateResponse(resp, "claude")
+		var tu *ContentBlock
+		for i := range a.Content {
+			if a.Content[i].Type == "tool_use" {
+				tu = &a.Content[i]
+				break
+			}
+		}
+		if tu == nil {
+			t.Fatalf("args %s: tool_use block missing: %+v", args, a.Content)
+		}
+		if got := strings.TrimSpace(string(tu.Input)); got != "{}" {
+			t.Errorf("args %s: got Input=%q, want \"{}\"", args, got)
+		}
+	}
+}
+
 func TestTranslateResponseCachedTokensMapping(t *testing.T) {
 	resp := &OAIResponse{
 		ID: "x",
